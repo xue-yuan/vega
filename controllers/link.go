@@ -27,6 +27,55 @@ func CreateShortLink(c fiber.Ctx) error {
 	if req.OriginalURL == "" {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Original URL is required"})
 	}
+	if !isValidURL(req.OriginalURL) {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Original URL must start with http:// or https://"})
+	}
+
+	if req.FallbackURL != nil && *req.FallbackURL != "" && !isValidURL(*req.FallbackURL) {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Fallback URL must start with http:// or https://"})
+	}
+	if req.IOSURL != nil && *req.IOSURL != "" && !isValidURL(*req.IOSURL) {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "iOS URL must start with http:// or https://"})
+	}
+	if req.AndroidURL != nil && *req.AndroidURL != "" && !isValidURL(*req.AndroidURL) {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Android URL must start with http:// or https://"})
+	}
+	if req.DesktopURL != nil && *req.DesktopURL != "" && !isValidURL(*req.DesktopURL) {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Desktop URL must start with http:// or https://"})
+	}
+
+	if req.IsABTest {
+		for i := range req.ABDestinations {
+			dest := &req.ABDestinations[i]
+			dest.URL = strings.TrimSpace(dest.URL)
+			if dest.URL == "" {
+				continue
+			}
+			if !isValidURL(dest.URL) {
+				return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "A/B testing destination URL must start with http:// or https://"})
+			}
+			if dest.Weight <= 0 {
+				return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "A/B testing destination weight must be greater than 0"})
+			}
+		}
+	}
+
+	if req.IsGeoTargeted {
+		for i := range req.GeoRules {
+			rule := &req.GeoRules[i]
+			rule.URL = strings.TrimSpace(rule.URL)
+			rule.CountryCode = strings.TrimSpace(rule.CountryCode)
+			if rule.URL == "" || rule.CountryCode == "" {
+				continue
+			}
+			if !isValidURL(rule.URL) {
+				return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Geo rule URL must start with http:// or https://"})
+			}
+			if len(rule.CountryCode) != 2 {
+				return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Geo rule country code must be exactly 2 characters (ISO 3166-1 alpha-2)"})
+			}
+		}
+	}
 
 	var userID *string
 	if val := c.Locals("user_id"); val != nil {
@@ -141,9 +190,6 @@ func CreateShortLink(c fiber.Ctx) error {
 		androidURL = req.AndroidURL
 		desktopURL = req.DesktopURL
 		isGeoTargeted = req.IsGeoTargeted
-	} else {
-		t := time.Now().AddDate(0, 0, 30)
-		expiresAt = &t
 	}
 
 	tx, err := config.DB.Begin(context.Background())
@@ -295,6 +341,52 @@ func UpdateShortLink(c fiber.Ctx) error {
 	var req models.UpdateLinkRequest
 	if err := c.Bind().JSON(&req); err != nil {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Invalid request body"})
+	}
+
+	if req.FallbackURL != nil && *req.FallbackURL != "" && !isValidURL(*req.FallbackURL) {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Fallback URL must start with http:// or https://"})
+	}
+	if req.IOSURL != nil && *req.IOSURL != "" && !isValidURL(*req.IOSURL) {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "iOS URL must start with http:// or https://"})
+	}
+	if req.AndroidURL != nil && *req.AndroidURL != "" && !isValidURL(*req.AndroidURL) {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Android URL must start with http:// or https://"})
+	}
+	if req.DesktopURL != nil && *req.DesktopURL != "" && !isValidURL(*req.DesktopURL) {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Desktop URL must start with http:// or https://"})
+	}
+
+	if req.ABDestinations != nil {
+		for i := range req.ABDestinations {
+			dest := &req.ABDestinations[i]
+			dest.URL = strings.TrimSpace(dest.URL)
+			if dest.URL == "" {
+				continue
+			}
+			if !isValidURL(dest.URL) {
+				return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "A/B testing destination URL must start with http:// or https://"})
+			}
+			if dest.Weight <= 0 {
+				return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "A/B testing destination weight must be greater than 0"})
+			}
+		}
+	}
+
+	if req.GeoRules != nil {
+		for i := range req.GeoRules {
+			rule := &req.GeoRules[i]
+			rule.URL = strings.TrimSpace(rule.URL)
+			rule.CountryCode = strings.TrimSpace(rule.CountryCode)
+			if rule.URL == "" || rule.CountryCode == "" {
+				continue
+			}
+			if !isValidURL(rule.URL) {
+				return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Geo rule URL must start with http:// or https://"})
+			}
+			if len(rule.CountryCode) != 2 {
+				return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Geo rule country code must be exactly 2 characters (ISO 3166-1 alpha-2)"})
+			}
+		}
 	}
 
 	var dbUserID string
@@ -578,4 +670,12 @@ func invalidateLinkCache(ctx context.Context, linkID string) {
 	} else {
 		log.Printf("Successfully invalidated cache key %s", cacheKey)
 	}
+}
+
+func isValidURL(u string) bool {
+	u = strings.TrimSpace(u)
+	if u == "" {
+		return false
+	}
+	return strings.HasPrefix(u, "http://") || strings.HasPrefix(u, "https://")
 }

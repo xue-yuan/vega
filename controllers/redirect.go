@@ -81,6 +81,9 @@ func RedirectNonMember(c fiber.Ctx) error {
 	if hash == "" {
 		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Hash missing"})
 	}
+	if decoded, err := url.PathUnescape(hash); err == nil {
+		hash = decoded
+	}
 
 	cacheKey := fmt.Sprintf("link:r:%s", hash)
 	link, err := getShortLinkWithCache(context.Background(), cacheKey, func() (models.ShortLink, *string, error) {
@@ -131,7 +134,7 @@ func RedirectNonMember(c fiber.Ctx) error {
 
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return c.Status(fiber.StatusNotFound).SendString("Short link not found")
+			return renderNotFoundHTML(c)
 		}
 		return c.Status(fiber.StatusInternalServerError).SendString("Database error")
 	}
@@ -145,6 +148,10 @@ func RedirectMember(c fiber.Ctx) error {
 
 	if !strings.HasPrefix(routeIDParam, "@") {
 		return c.Next()
+	}
+
+	if decoded, err := url.PathUnescape(hash); err == nil {
+		hash = decoded
 	}
 
 	cleanRouteID := strings.TrimPrefix(routeIDParam, "@")
@@ -208,7 +215,7 @@ func RedirectMember(c fiber.Ctx) error {
 
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return c.Status(fiber.StatusNotFound).SendString("Short link not found in user space")
+			return renderNotFoundHTML(c)
 		}
 		return c.Status(fiber.StatusInternalServerError).SendString("Database error")
 	}
@@ -246,8 +253,8 @@ func VerifyPassword(c fiber.Ctx) error {
 		Path:     "/",
 		Expires:  time.Now().Add(1 * time.Hour),
 		HTTPOnly: true,
-		Secure:   false,
-		SameSite: "Lax",
+		Secure:   true,
+		SameSite: "None",
 	})
 
 	return c.JSON(fiber.Map{"message": "Verification successful"})
@@ -320,8 +327,6 @@ func executeRedirect(c fiber.Ctx, link models.ShortLink) error {
 		if cookieValue != "authorized" {
 			originalPath := c.OriginalURL()
 			passwordPromptURL := fmt.Sprintf("%s/verify-password/%d?redirect=%s", frontendURL, link.ID, url.QueryEscape(originalPath))
-
-			logClickAsync(c, link.ID)
 
 			if hasOGTags(link) {
 				return renderOGRedirectHTML(c, link, passwordPromptURL)
@@ -447,6 +452,16 @@ func renderOGRedirectHTML(c fiber.Ctx, link models.ShortLink, targetURL string) 
 
 	requestURL := c.BaseURL() + c.OriginalURL()
 
+	jsTargetURLBytes, err := json.Marshal(targetURL)
+	jsTargetURL := ""
+	if err != nil {
+		jsTargetURL = fmt.Sprintf("%q", targetURL)
+	} else {
+		jsTargetURL = string(jsTargetURLBytes)
+	}
+
+	htmlTargetURL := escapeHTML(targetURL)
+
 	c.Set("Content-Type", "text/html; charset=utf-8")
 	html := fmt.Sprintf(`<!DOCTYPE html>
 <html>
@@ -471,7 +486,7 @@ func renderOGRedirectHTML(c fiber.Ctx, link models.ShortLink, targetURL string) 
 
   <!-- Immediate Redirect -->
   <meta http-equiv="refresh" content="0;url=%s" />
-  <script>window.location.replace("%s");</script>
+  <script>window.location.replace(%s);</script>
 </head>
 <body>
   <p>Redirecting to <a href="%s">%s</a>...</p>
@@ -486,10 +501,10 @@ func renderOGRedirectHTML(c fiber.Ctx, link models.ShortLink, targetURL string) 
 		escapeHTML(title),
 		escapeHTML(desc),
 		escapeHTML(img),
-		targetURL,
-		targetURL,
-		targetURL,
-		targetURL,
+		htmlTargetURL,
+		jsTargetURL,
+		htmlTargetURL,
+		htmlTargetURL,
 	)
 	return c.SendString(html)
 }
@@ -501,6 +516,33 @@ func escapeHTML(s string) string {
 	s = strings.ReplaceAll(s, "\"", "&quot;")
 	s = strings.ReplaceAll(s, "'", "&#39;")
 	return s
+}
+
+func renderNotFoundHTML(c fiber.Ctx) error {
+	c.Set("Content-Type", "text/html; charset=utf-8")
+	return c.Status(fiber.StatusNotFound).SendString(`<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Link Not Found - Vega</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-zinc-950 text-zinc-100 min-h-screen flex items-center justify-center p-6 font-sans">
+  <div class="max-w-md w-full text-center space-y-6">
+    <p class="text-8xl font-black text-zinc-800 select-none">404</p>
+    <div class="space-y-4 border border-zinc-800/80 bg-zinc-900/40 backdrop-blur-xl p-8 rounded-3xl shadow-2xl">
+      <div class="mx-auto text-rose-400 bg-rose-950/20 w-fit p-4 rounded-full border border-rose-500/20">
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor" class="w-8 h-8">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M13.19 8.688a4.5 4.5 0 0 1 1.242 7.244l-4.5 4.5a4.5 4.5 0 0 1-6.364-6.364l1.757-1.757m13.35-.622 1.757-1.757a4.5 4.5 0 0 0-6.364-6.364l-4.5 4.5a4.5 4.5 0 0 0 1.242 7.244" />
+        </svg>
+      </div>
+      <h1 class="text-2xl font-bold tracking-tight">Short Link Not Found</h1>
+      <p class="text-zinc-400 text-sm">This link doesn&apos;t exist or may have been removed. Double-check the URL and try again.</p>
+    </div>
+  </div>
+</body>
+</html>`)
 }
 
 func logClickAsync(c fiber.Ctx, linkID int) {
@@ -517,14 +559,18 @@ func logClickAsync(c fiber.Ctx, linkID int) {
 			}
 		}
 
-		_, err := config.DB.Exec(
-			context.Background(),
-			`INSERT INTO click_logs (link_id, browser, os, referrer)
-			 VALUES ($1, $2, $3, $4)`,
-			lid, br, osn, ref,
-		)
-		if err != nil {
-			log.Printf("Failed to record click log: %v", err)
+		if config.CH != nil {
+			err := config.CH.Exec(
+				context.Background(),
+				`INSERT INTO click_logs (link_id, clicked_at, browser, os, referrer)
+				 VALUES ($1, $2, $3, $4, $5)`,
+				lid, time.Now().UTC(), br, osn, ref,
+			)
+			if err != nil {
+				log.Printf("Failed to record ClickHouse click log: %v", err)
+			}
+		} else {
+			log.Println("Warning: ClickHouse connection is nil, skipping click logging")
 		}
 	}(linkID, browser, osName, referrer)
 }

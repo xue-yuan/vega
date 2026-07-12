@@ -28,6 +28,11 @@ func main() {
 		defer redisClient.Close()
 	}
 
+	chConn := config.InitClickHouse()
+	if chConn != nil {
+		defer chConn.Close()
+	}
+
 	app := fiber.New(fiber.Config{
 		AppName: "Vega Backend",
 	})

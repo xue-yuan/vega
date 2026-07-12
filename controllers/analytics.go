@@ -42,16 +42,19 @@ func GetLinkAnalytics(c fiber.Ctx) error {
 	}
 
 	var totalClicks int
-	err = config.DB.QueryRow(
-		context.Background(),
-		"SELECT COUNT(*) FROM click_logs WHERE link_id = $1",
-		linkID,
-	).Scan(&totalClicks)
-	if err != nil {
-		log.Printf("Failed to count clicks: %v", err)
-		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Database query error"})
+	if config.CH != nil {
+		err = config.CH.QueryRow(
+			context.Background(),
+			"SELECT count() FROM click_logs WHERE link_id = $1",
+			linkID,
+		).Scan(&totalClicks)
+		if err != nil {
+			log.Printf("Failed to count clicks from ClickHouse: %v", err)
+			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Analytics database error"})
+		}
 	}
 
+	clicksTrend := []models.ClickTrendData{}
 	trendMap := make(map[string]int)
 	now := time.Now()
 	for i := 6; i >= 0; i-- {
@@ -59,27 +62,30 @@ func GetLinkAnalytics(c fiber.Ctx) error {
 		trendMap[dateStr] = 0
 	}
 
-	rows, err := config.DB.Query(
-		context.Background(),
-		`SELECT TO_CHAR(clicked_at, 'YYYY-MM-DD') AS date, COUNT(*)
-		 FROM click_logs
-		 WHERE link_id = $1 AND clicked_at >= $2
-		 GROUP BY date
-		 ORDER BY date ASC`,
-		linkID, now.AddDate(0, 0, -6).Truncate(24*time.Hour),
-	)
-	if err == nil {
-		defer rows.Close()
-		for rows.Next() {
-			var date string
-			var count int
-			if err := rows.Scan(&date, &count); err == nil {
-				trendMap[date] = count
+	if config.CH != nil {
+		rows, err := config.CH.Query(
+			context.Background(),
+			`SELECT formatDateTime(clicked_at, '%Y-%m-%d') AS date, count()
+			 FROM click_logs
+			 WHERE link_id = $1 AND clicked_at >= $2
+			 GROUP BY date
+			 ORDER BY date ASC`,
+			linkID, now.AddDate(0, 0, -6).Truncate(24*time.Hour),
+		)
+		if err == nil {
+			defer rows.Close()
+			for rows.Next() {
+				var date string
+				var count int
+				if err := rows.Scan(&date, &count); err == nil {
+					trendMap[date] = count
+				}
 			}
+		} else {
+			log.Printf("Failed to query click trends from ClickHouse: %v", err)
 		}
 	}
 
-	clicksTrend := []models.ClickTrendData{}
 	for i := 6; i >= 0; i-- {
 		dateStr := now.AddDate(0, 0, -i).Format("2006-01-02")
 		clicksTrend = append(clicksTrend, models.ClickTrendData{
@@ -89,63 +95,75 @@ func GetLinkAnalytics(c fiber.Ctx) error {
 	}
 
 	referrers := []models.DistributionData{}
-	refRows, err := config.DB.Query(
-		context.Background(),
-		`SELECT referrer AS name, COUNT(*) AS value
-		 FROM click_logs
-		 WHERE link_id = $1
-		 GROUP BY referrer
-		 ORDER BY value DESC
-		 LIMIT 10`,
-		linkID,
-	)
-	if err == nil {
-		defer refRows.Close()
-		for refRows.Next() {
-			var d models.DistributionData
-			if err := refRows.Scan(&d.Name, &d.Value); err == nil {
-				referrers = append(referrers, d)
+	if config.CH != nil {
+		refRows, err := config.CH.Query(
+			context.Background(),
+			`SELECT referrer AS name, count() AS value
+			 FROM click_logs
+			 WHERE link_id = $1
+			 GROUP BY referrer
+			 ORDER BY value DESC
+			 LIMIT 10`,
+			linkID,
+		)
+		if err == nil {
+			defer refRows.Close()
+			for refRows.Next() {
+				var d models.DistributionData
+				if err := refRows.Scan(&d.Name, &d.Value); err == nil {
+					referrers = append(referrers, d)
+				}
 			}
+		} else {
+			log.Printf("Failed to query referrers from ClickHouse: %v", err)
 		}
 	}
 
 	browsers := []models.DistributionData{}
-	brRows, err := config.DB.Query(
-		context.Background(),
-		`SELECT browser AS name, COUNT(*) AS value
-		 FROM click_logs
-		 WHERE link_id = $1
-		 GROUP BY browser
-		 ORDER BY value DESC`,
-		linkID,
-	)
-	if err == nil {
-		defer brRows.Close()
-		for brRows.Next() {
-			var d models.DistributionData
-			if err := brRows.Scan(&d.Name, &d.Value); err == nil {
-				browsers = append(browsers, d)
+	if config.CH != nil {
+		brRows, err := config.CH.Query(
+			context.Background(),
+			`SELECT browser AS name, count() AS value
+			 FROM click_logs
+			 WHERE link_id = $1
+			 GROUP BY browser
+			 ORDER BY value DESC`,
+			linkID,
+		)
+		if err == nil {
+			defer brRows.Close()
+			for brRows.Next() {
+				var d models.DistributionData
+				if err := brRows.Scan(&d.Name, &d.Value); err == nil {
+					browsers = append(browsers, d)
+				}
 			}
+		} else {
+			log.Printf("Failed to query browsers from ClickHouse: %v", err)
 		}
 	}
 
 	oss := []models.DistributionData{}
-	osRows, err := config.DB.Query(
-		context.Background(),
-		`SELECT os AS name, COUNT(*) AS value
-		 FROM click_logs
-		 WHERE link_id = $1
-		 GROUP BY os
-		 ORDER BY value DESC`,
-		linkID,
-	)
-	if err == nil {
-		defer osRows.Close()
-		for osRows.Next() {
-			var d models.DistributionData
-			if err := osRows.Scan(&d.Name, &d.Value); err == nil {
-				oss = append(oss, d)
+	if config.CH != nil {
+		osRows, err := config.CH.Query(
+			context.Background(),
+			`SELECT os AS name, count() AS value
+			 FROM click_logs
+			 WHERE link_id = $1
+			 GROUP BY os
+			 ORDER BY value DESC`,
+			linkID,
+		)
+		if err == nil {
+			defer osRows.Close()
+			for osRows.Next() {
+				var d models.DistributionData
+				if err := osRows.Scan(&d.Name, &d.Value); err == nil {
+					oss = append(oss, d)
+				}
 			}
+		} else {
+			log.Printf("Failed to query OS distribution from ClickHouse: %v", err)
 		}
 	}
 
