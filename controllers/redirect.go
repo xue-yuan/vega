@@ -546,6 +546,20 @@ func renderNotFoundHTML(c fiber.Ctx) error {
 }
 
 func logClickAsync(c fiber.Ctx, linkID int) {
+	purpose := strings.ToLower(c.Get("Purpose"))
+	secPurpose := strings.ToLower(c.Get("Sec-Purpose"))
+	xPurpose := strings.ToLower(c.Get("X-Purpose"))
+	secPrerender := strings.ToLower(c.Get("Sec-Prerender"))
+	xMoz := strings.ToLower(c.Get("X-Moz"))
+
+	if strings.Contains(purpose, "prefetch") || strings.Contains(purpose, "prerender") ||
+		strings.Contains(secPurpose, "prefetch") || strings.Contains(secPurpose, "prerender") ||
+		strings.Contains(xPurpose, "prefetch") || strings.Contains(xPurpose, "prerender") ||
+		strings.Contains(secPrerender, "prefetch") || strings.Contains(secPrerender, "prerender") ||
+		strings.Contains(xMoz, "prefetch") {
+		return
+	}
+
 	ua := c.Get("User-Agent")
 	referrer := c.Get("Referer")
 	browser, osName := utils.ParseUserAgent(ua)
@@ -563,8 +577,8 @@ func logClickAsync(c fiber.Ctx, linkID int) {
 			err := config.CH.Exec(
 				context.Background(),
 				`INSERT INTO click_logs (link_id, clicked_at, browser, os, referrer)
-				 VALUES ($1, $2, $3, $4, $5)`,
-				lid, time.Now().UTC(), br, osn, ref,
+				 VALUES (?, ?, ?, ?, ?)`,
+				int32(lid), time.Now().UTC(), br, osn, ref,
 			)
 			if err != nil {
 				log.Printf("Failed to record ClickHouse click log: %v", err)

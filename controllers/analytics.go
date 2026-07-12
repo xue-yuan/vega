@@ -43,15 +43,17 @@ func GetLinkAnalytics(c fiber.Ctx) error {
 
 	var totalClicks int
 	if config.CH != nil {
+		var count uint64
 		err = config.CH.QueryRow(
 			context.Background(),
-			"SELECT count() FROM click_logs WHERE link_id = $1",
-			linkID,
-		).Scan(&totalClicks)
+			"SELECT count() FROM click_logs WHERE link_id = ?",
+			int32(linkID),
+		).Scan(&count)
 		if err != nil {
 			log.Printf("Failed to count clicks from ClickHouse: %v", err)
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Analytics database error"})
 		}
+		totalClicks = int(count)
 	}
 
 	clicksTrend := []models.ClickTrendData{}
@@ -67,18 +69,18 @@ func GetLinkAnalytics(c fiber.Ctx) error {
 			context.Background(),
 			`SELECT formatDateTime(clicked_at, '%Y-%m-%d') AS date, count()
 			 FROM click_logs
-			 WHERE link_id = $1 AND clicked_at >= $2
+			 WHERE link_id = ? AND clicked_at >= ?
 			 GROUP BY date
 			 ORDER BY date ASC`,
-			linkID, now.AddDate(0, 0, -6).Truncate(24*time.Hour),
+			int32(linkID), now.AddDate(0, 0, -6).Truncate(24*time.Hour),
 		)
 		if err == nil {
 			defer rows.Close()
 			for rows.Next() {
 				var date string
-				var count int
+				var count uint64
 				if err := rows.Scan(&date, &count); err == nil {
-					trendMap[date] = count
+					trendMap[date] = int(count)
 				}
 			}
 		} else {
@@ -100,18 +102,22 @@ func GetLinkAnalytics(c fiber.Ctx) error {
 			context.Background(),
 			`SELECT referrer AS name, count() AS value
 			 FROM click_logs
-			 WHERE link_id = $1
+			 WHERE link_id = ?
 			 GROUP BY referrer
 			 ORDER BY value DESC
 			 LIMIT 10`,
-			linkID,
+			int32(linkID),
 		)
 		if err == nil {
 			defer refRows.Close()
 			for refRows.Next() {
-				var d models.DistributionData
-				if err := refRows.Scan(&d.Name, &d.Value); err == nil {
-					referrers = append(referrers, d)
+				var name string
+				var val uint64
+				if err := refRows.Scan(&name, &val); err == nil {
+					referrers = append(referrers, models.DistributionData{
+						Name:  name,
+						Value: int(val),
+					})
 				}
 			}
 		} else {
@@ -125,17 +131,21 @@ func GetLinkAnalytics(c fiber.Ctx) error {
 			context.Background(),
 			`SELECT browser AS name, count() AS value
 			 FROM click_logs
-			 WHERE link_id = $1
+			 WHERE link_id = ?
 			 GROUP BY browser
 			 ORDER BY value DESC`,
-			linkID,
+			int32(linkID),
 		)
 		if err == nil {
 			defer brRows.Close()
 			for brRows.Next() {
-				var d models.DistributionData
-				if err := brRows.Scan(&d.Name, &d.Value); err == nil {
-					browsers = append(browsers, d)
+				var name string
+				var val uint64
+				if err := brRows.Scan(&name, &val); err == nil {
+					browsers = append(browsers, models.DistributionData{
+						Name:  name,
+						Value: int(val),
+					})
 				}
 			}
 		} else {
@@ -149,17 +159,21 @@ func GetLinkAnalytics(c fiber.Ctx) error {
 			context.Background(),
 			`SELECT os AS name, count() AS value
 			 FROM click_logs
-			 WHERE link_id = $1
+			 WHERE link_id = ?
 			 GROUP BY os
 			 ORDER BY value DESC`,
-			linkID,
+			int32(linkID),
 		)
 		if err == nil {
 			defer osRows.Close()
 			for osRows.Next() {
-				var d models.DistributionData
-				if err := osRows.Scan(&d.Name, &d.Value); err == nil {
-					oss = append(oss, d)
+				var name string
+				var val uint64
+				if err := osRows.Scan(&name, &val); err == nil {
+					oss = append(oss, models.DistributionData{
+						Name:  name,
+						Value: int(val),
+					})
 				}
 			}
 		} else {
