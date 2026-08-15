@@ -129,3 +129,10 @@ type LinkAnalyticsResponse struct {
 	Browsers    []DistributionData `json:"browsers"`
 	OSs         []DistributionData `json:"oss"`
 }
+
+type PaginatedLinksResponse struct {
+	Links []ShortLink `json:"links"`
+	Total int         `json:"total"`
+	Page  int         `json:"page"`
+	Limit int         `json:"limit"`
+}

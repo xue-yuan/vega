@@ -23,6 +23,20 @@ func TestGenerateRandomHash(t *testing.T) {
 	}
 }
 
+func TestCharsetHasNoDuplicates(t *testing.T) {
+	seen := map[rune]bool{}
+	for _, c := range charset {
+		if seen[c] {
+			t.Errorf("Charset contains duplicate character: %c", c)
+		}
+		seen[c] = true
+	}
+
+	if len(charset) != 62 {
+		t.Errorf("Expected 62 characters (a-z, A-Z, 0-9), got %d", len(charset))
+	}
+}
+
 func isCharInCharset(char rune) bool {
 	for _, c := range charset {
 		if c == char {

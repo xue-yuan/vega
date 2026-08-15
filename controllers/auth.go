@@ -127,8 +127,13 @@ func UpdateRouteID(c fiber.Ctx) error {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Invalid request body"})
 	}
 
-	cleanRouteID := strings.TrimPrefix(req.RouteID, "@")
-	cleanRouteID = strings.TrimSpace(strings.ToLower(cleanRouteID))
+	cleanRouteID := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(req.RouteID), "@"))
+
+	if cleanRouteID != strings.ToLower(cleanRouteID) {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+			"error": "Route ID must be lowercase",
+		})
+	}
 
 	if !routeIDRegex.MatchString(cleanRouteID) {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
@@ -140,6 +145,16 @@ func UpdateRouteID(c fiber.Ctx) error {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
 			"error": "Route ID must be between 3 and 30 characters",
 		})
+	}
+
+	var oldRouteID *string
+	if err := config.DB.QueryRow(
+		context.Background(),
+		"SELECT route_id FROM users WHERE id = $1",
+		userID,
+	).Scan(&oldRouteID); err != nil {
+		log.Printf("DB error reading current route ID: %v", err)
+		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Database error"})
 	}
 
 	var existingUserID string
@@ -166,6 +181,10 @@ func UpdateRouteID(c fiber.Ctx) error {
 	if err != nil {
 		log.Printf("Failed to update route ID: %v", err)
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to update route ID"})
+	}
+
+	if oldRouteID != nil && *oldRouteID != cleanRouteID {
+		invalidateRouteCache(context.Background(), userID, *oldRouteID)
 	}
 
 	var user models.User

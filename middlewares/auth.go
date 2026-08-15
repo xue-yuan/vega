@@ -1,8 +1,10 @@
 package middlewares
 
 import (
+	"context"
 	"strings"
 
+	"vega-backend/session"
 	"vega-backend/utils"
 
 	"github.com/gofiber/fiber/v3"
@@ -32,9 +34,13 @@ func AuthRequired() fiber.Handler {
 			})
 		}
 
-		c.Locals("user_id", claims.UserID)
-		c.Locals("email", claims.Email)
-		c.Locals("name", claims.Name)
+		if session.IsRevoked(context.Background(), claims.ID) {
+			return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
+				"error": "Token has been revoked",
+			})
+		}
+
+		setAuthLocals(c, claims)
 
 		return c.Next()
 	}
@@ -54,12 +60,17 @@ func OptionalAuth() fiber.Handler {
 
 		tokenStr := parts[1]
 		claims, err := utils.ValidateJWT(tokenStr)
-		if err == nil {
-			c.Locals("user_id", claims.UserID)
-			c.Locals("email", claims.Email)
-			c.Locals("name", claims.Name)
+		if err == nil && !session.IsRevoked(context.Background(), claims.ID) {
+			setAuthLocals(c, claims)
 		}
 
 		return c.Next()
 	}
+}
+
+func setAuthLocals(c fiber.Ctx, claims *utils.Claims) {
+	c.Locals("user_id", claims.UserID)
+	c.Locals("email", claims.Email)
+	c.Locals("name", claims.Name)
+	c.Locals("claims", claims)
 }

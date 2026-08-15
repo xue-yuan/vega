@@ -31,6 +31,8 @@ func TestGetDeviceType(t *testing.T) {
 }
 
 func TestDetermineRedirectTarget(t *testing.T) {
+	t.Setenv("ALLOW_GEO_OVERRIDE", "true")
+
 	app := fiber.New()
 
 	strPtr := func(s string) *string { return &s }
@@ -156,6 +158,38 @@ func TestDetermineRedirectTarget(t *testing.T) {
 		target := string(body)
 		if target != "https://google.com" {
 			t.Errorf("Expected https://google.com, got %q", target)
+		}
+	})
+
+	t.Run("Geo override ignored unless explicitly enabled", func(t *testing.T) {
+		t.Setenv("ALLOW_GEO_OVERRIDE", "")
+
+		req := httptest.NewRequest(http.MethodGet, "/test-geo?country=tw", nil)
+		req.Header.Set("X-Mock-Country", "US")
+		resp, err := app.Test(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		target := string(body)
+		if target != "https://google.com" {
+			t.Errorf("Expected client-supplied country to be ignored, got %q", target)
+		}
+	})
+
+	t.Run("Geo-based CF-IPCountry Redirection", func(t *testing.T) {
+		t.Setenv("ALLOW_GEO_OVERRIDE", "")
+
+		req := httptest.NewRequest(http.MethodGet, "/test-geo", nil)
+		req.Header.Set("CF-IPCountry", "TW")
+		resp, err := app.Test(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		target := string(body)
+		if target != "https://google.com/tw" {
+			t.Errorf("Expected https://google.com/tw, got %q", target)
 		}
 	})
 

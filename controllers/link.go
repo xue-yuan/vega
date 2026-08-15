@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strconv"
 	"strings"
 	"time"
 
+	"vega-backend/clicklog"
 	"vega-backend/config"
 	"vega-backend/models"
 	"vega-backend/utils"
@@ -255,19 +257,47 @@ func CreateShortLink(c fiber.Ctx) error {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to commit short link"})
 	}
 
+	invalidateLinkCacheByHash(context.Background(), userID, hash)
+
 	return c.Status(fiber.StatusCreated).JSON(link)
 }
 
+const (
+	defaultLinksPerPage = 20
+	maxLinksPerPage     = 100
+)
+
 func GetUserShortLinks(c fiber.Ctx) error {
 	userID := c.Locals("user_id").(string)
+
+	page := fiber.Query(c, "page", 1)
+	if page < 1 {
+		page = 1
+	}
+	limit := fiber.Query(c, "limit", defaultLinksPerPage)
+	if limit < 1 {
+		limit = defaultLinksPerPage
+	}
+	limit = min(limit, maxLinksPerPage)
+
+	var total int
+	if err := config.DB.QueryRow(
+		context.Background(),
+		"SELECT count(*) FROM short_links WHERE user_id = $1",
+		userID,
+	).Scan(&total); err != nil {
+		log.Printf("Failed to count user short links: %v", err)
+		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Database error"})
+	}
 
 	rows, err := config.DB.Query(
 		context.Background(),
 		`SELECT id, original_url, hash, user_id, password_hash IS NOT NULL, og_title, og_description, og_image, expires_at, is_one_time, is_active, fallback_url, is_ab_test, ios_url, android_url, desktop_url, is_geo_targeted, created_at
 		 FROM short_links
 		 WHERE user_id = $1
-		 ORDER BY created_at DESC`,
-		userID,
+		 ORDER BY created_at DESC, id DESC
+		 LIMIT $2 OFFSET $3`,
+		userID, limit, (page-1)*limit,
 	)
 	if err != nil {
 		log.Printf("Failed to query user short links: %v", err)
@@ -331,7 +361,12 @@ func GetUserShortLinks(c fiber.Ctx) error {
 		}
 	}
 
-	return c.JSON(links)
+	return c.JSON(models.PaginatedLinksResponse{
+		Links: links,
+		Total: total,
+		Page:  page,
+		Limit: limit,
+	})
 }
 
 func UpdateShortLink(c fiber.Ctx) error {
@@ -389,22 +424,63 @@ func UpdateShortLink(c fiber.Ctx) error {
 		}
 	}
 
-	var dbUserID string
+	var dbUserID, routeID *string
+	var hash string
 	err := config.DB.QueryRow(
 		context.Background(),
-		"SELECT user_id FROM short_links WHERE id = $1",
+		`SELECT `+linkCacheIdentity+`
+		 FROM short_links l
+		 LEFT JOIN users u ON u.id = l.user_id
+		 WHERE l.id = $1`,
 		linkID,
-	).Scan(&dbUserID)
+	).Scan(&dbUserID, &routeID, &hash)
 
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Short link not found"})
 		}
+		log.Printf("Failed to look up link owner: %v", err)
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Database error"})
 	}
 
-	if dbUserID != userID {
+	if dbUserID == nil || *dbUserID != userID {
 		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "You do not own this link"})
+	}
+
+	update := &linkUpdate{}
+
+	if req.ClearPassword {
+		update.set("password_hash", nil)
+	} else if req.Password != nil && *req.Password != "" {
+		hashed, err := bcrypt.GenerateFromPassword([]byte(*req.Password), bcrypt.DefaultCost)
+		if err != nil {
+			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to encrypt password"})
+		}
+		update.set("password_hash", string(hashed))
+	}
+
+	update.setNullableString("og_title", req.OGTitle)
+	update.setNullableString("og_description", req.OGDescription)
+	update.setNullableString("og_image", req.OGImage)
+	update.setNullableString("fallback_url", req.FallbackURL)
+	update.setNullableString("ios_url", req.IOSURL)
+	update.setNullableString("android_url", req.AndroidURL)
+	update.setNullableString("desktop_url", req.DesktopURL)
+
+	if req.ClearExpiration {
+		update.set("expires_at", nil)
+	} else if req.ExpiresAt != nil {
+		update.set("expires_at", *req.ExpiresAt)
+	}
+
+	if req.IsOneTime != nil {
+		update.set("is_one_time", *req.IsOneTime)
+	}
+	if req.IsABTest != nil {
+		update.set("is_ab_test", *req.IsABTest)
+	}
+	if req.IsGeoTargeted != nil {
+		update.set("is_geo_targeted", *req.IsGeoTargeted)
 	}
 
 	tx, err := config.DB.Begin(context.Background())
@@ -413,60 +489,11 @@ func UpdateShortLink(c fiber.Ctx) error {
 	}
 	defer tx.Rollback(context.Background())
 
-	if req.ClearPassword {
-		_, err = tx.Exec(context.Background(), "UPDATE short_links SET password_hash = NULL WHERE id = $1", linkID)
-	} else if req.Password != nil && *req.Password != "" {
-		hashed, err := bcrypt.GenerateFromPassword([]byte(*req.Password), bcrypt.DefaultCost)
-		if err != nil {
-			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to encrypt password"})
-		}
-		_, err = tx.Exec(context.Background(), "UPDATE short_links SET password_hash = $1 WHERE id = $2", string(hashed), linkID)
-	}
-	if err != nil {
-		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to update password"})
+	if err := update.exec(context.Background(), tx, linkID); err != nil {
+		log.Printf("Failed to update link %s: %v", linkID, err)
+		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to update short link"})
 	}
 
-	_, err = tx.Exec(
-		context.Background(),
-		"UPDATE short_links SET og_title = $1, og_description = $2, og_image = $3 WHERE id = $4",
-		req.OGTitle, req.OGDescription, req.OGImage, linkID,
-	)
-	if err != nil {
-		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to update OG tags"})
-	}
-
-	if req.ClearExpiration {
-		_, err = tx.Exec(context.Background(), "UPDATE short_links SET expires_at = NULL WHERE id = $1", linkID)
-	} else if req.ExpiresAt != nil {
-		_, err = tx.Exec(context.Background(), "UPDATE short_links SET expires_at = $1 WHERE id = $2", req.ExpiresAt, linkID)
-	}
-	if err != nil {
-		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to update expiration date"})
-	}
-
-	if req.IsOneTime != nil {
-		_, err = tx.Exec(context.Background(), "UPDATE short_links SET is_one_time = $1 WHERE id = $2", *req.IsOneTime, linkID)
-		if err != nil {
-			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to update is_one_time status"})
-		}
-	}
-	if req.FallbackURL != nil {
-		var fallbackVal *string
-		if *req.FallbackURL != "" {
-			fallbackVal = req.FallbackURL
-		}
-		_, err = tx.Exec(context.Background(), "UPDATE short_links SET fallback_url = $1 WHERE id = $2", fallbackVal, linkID)
-		if err != nil {
-			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to update fallback URL"})
-		}
-	}
-
-	if req.IsABTest != nil {
-		_, err = tx.Exec(context.Background(), "UPDATE short_links SET is_ab_test = $1 WHERE id = $2", *req.IsABTest, linkID)
-		if err != nil {
-			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to update is_ab_test status"})
-		}
-	}
 	if req.IsABTest != nil || req.ABDestinations != nil {
 		_, _ = tx.Exec(context.Background(), "DELETE FROM link_destinations WHERE link_id = $1", linkID)
 		activeAB := false
@@ -492,43 +519,6 @@ func UpdateShortLink(c fiber.Ctx) error {
 		}
 	}
 
-	if req.IOSURL != nil {
-		var iosVal *string
-		if *req.IOSURL != "" {
-			iosVal = req.IOSURL
-		}
-		_, err = tx.Exec(context.Background(), "UPDATE short_links SET ios_url = $1 WHERE id = $2", iosVal, linkID)
-		if err != nil {
-			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to update iOS URL"})
-		}
-	}
-	if req.AndroidURL != nil {
-		var androidVal *string
-		if *req.AndroidURL != "" {
-			androidVal = req.AndroidURL
-		}
-		_, err = tx.Exec(context.Background(), "UPDATE short_links SET android_url = $1 WHERE id = $2", androidVal, linkID)
-		if err != nil {
-			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to update Android URL"})
-		}
-	}
-	if req.DesktopURL != nil {
-		var desktopVal *string
-		if *req.DesktopURL != "" {
-			desktopVal = req.DesktopURL
-		}
-		_, err = tx.Exec(context.Background(), "UPDATE short_links SET desktop_url = $1 WHERE id = $2", desktopVal, linkID)
-		if err != nil {
-			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to update Desktop URL"})
-		}
-	}
-
-	if req.IsGeoTargeted != nil {
-		_, err = tx.Exec(context.Background(), "UPDATE short_links SET is_geo_targeted = $1 WHERE id = $2", *req.IsGeoTargeted, linkID)
-		if err != nil {
-			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to update is_geo_targeted status"})
-		}
-	}
 	if req.IsGeoTargeted != nil || req.GeoRules != nil {
 		_, _ = tx.Exec(context.Background(), "DELETE FROM link_geo_rules WHERE link_id = $1", linkID)
 		activeGeo := false
@@ -559,43 +549,25 @@ func UpdateShortLink(c fiber.Ctx) error {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Commit error"})
 	}
 
-	invalidateLinkCache(context.Background(), linkID)
+	if key, ok := cacheKeyFor(dbUserID, routeID, hash); ok {
+		invalidateCacheKey(context.Background(), key)
+	}
 
 	var link models.ShortLink
-	err = config.DB.QueryRow(
+	var passwordHash *string
+	err = scanShortLink(config.DB.QueryRow(
 		context.Background(),
-		`SELECT id, original_url, hash, user_id, password_hash IS NOT NULL, og_title, og_description, og_image, expires_at, is_one_time, is_active, fallback_url, is_ab_test, ios_url, android_url, desktop_url, is_geo_targeted, created_at
-		 FROM short_links WHERE id = $1`,
+		`SELECT `+shortLinkColumns+` FROM short_links WHERE id = $1`,
 		linkID,
-	).Scan(&link.ID, &link.OriginalURL, &link.Hash, &link.UserID, &link.HasPassword, &link.OGTitle, &link.OGDescription, &link.OGImage, &link.ExpiresAt, &link.IsOneTime, &link.IsActive, &link.FallbackURL, &link.IsABTest, &link.IOSURL, &link.AndroidURL, &link.DesktopURL, &link.IsGeoTargeted, &link.CreatedAt)
+	), &link, &passwordHash)
 
-	link.ABDestinations = []models.ABDestination{}
-	link.GeoRules = []models.GeoRule{}
+	if err != nil {
+		log.Printf("Failed to read back updated link: %v", err)
+		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Link was updated but could not be loaded"})
+	}
 
-	if link.IsABTest {
-		rows, err := config.DB.Query(context.Background(), "SELECT id, link_id, url, weight FROM link_destinations WHERE link_id = $1 ORDER BY id ASC", link.ID)
-		if err == nil {
-			defer rows.Close()
-			for rows.Next() {
-				var dest models.ABDestination
-				if err := rows.Scan(&dest.ID, &dest.LinkID, &dest.URL, &dest.Weight); err == nil {
-					link.ABDestinations = append(link.ABDestinations, dest)
-				}
-			}
-		}
-	}
-	if link.IsGeoTargeted {
-		rows, err := config.DB.Query(context.Background(), "SELECT id, link_id, country_code, url FROM link_geo_rules WHERE link_id = $1 ORDER BY id ASC", link.ID)
-		if err == nil {
-			defer rows.Close()
-			for rows.Next() {
-				var rule models.GeoRule
-				if err := rows.Scan(&rule.ID, &rule.LinkID, &rule.CountryCode, &rule.URL); err == nil {
-					link.GeoRules = append(link.GeoRules, rule)
-				}
-			}
-		}
-	}
+	link.HasPassword = passwordHash != nil
+	loadLinkRelations(context.Background(), &link)
 
 	return c.JSON(link)
 }
@@ -604,25 +576,33 @@ func DeleteShortLink(c fiber.Ctx) error {
 	userID := c.Locals("user_id").(string)
 	linkID := c.Params("id")
 
-	var dbUserID string
+	var dbUserID, routeID *string
+	var hash string
 	err := config.DB.QueryRow(
 		context.Background(),
-		"SELECT user_id FROM short_links WHERE id = $1",
+		`SELECT `+linkCacheIdentity+`
+		 FROM short_links l
+		 LEFT JOIN users u ON u.id = l.user_id
+		 WHERE l.id = $1`,
 		linkID,
-	).Scan(&dbUserID)
+	).Scan(&dbUserID, &routeID, &hash)
 
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Short link not found"})
 		}
+		log.Printf("Failed to look up link owner: %v", err)
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Database error"})
 	}
 
-	if dbUserID != userID {
+	if dbUserID == nil || *dbUserID != userID {
 		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "You do not own this link"})
 	}
 
-	invalidateLinkCache(context.Background(), linkID)
+	numericLinkID, err := strconv.Atoi(linkID)
+	if err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Invalid link ID"})
+	}
 
 	_, err = config.DB.Exec(context.Background(), "DELETE FROM short_links WHERE id = $1", linkID)
 	if err != nil {
@@ -630,46 +610,48 @@ func DeleteShortLink(c fiber.Ctx) error {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to delete link"})
 	}
 
+	if key, ok := cacheKeyFor(dbUserID, routeID, hash); ok {
+		invalidateCacheKey(context.Background(), key)
+	}
+
+	clicklog.ScheduleDeletion(int32(numericLinkID))
+
 	return c.JSON(fiber.Map{"message": "Short link deleted successfully"})
 }
+type linkUpdate struct {
+	assignments []string
+	args        []any
+}
 
-func invalidateLinkCache(ctx context.Context, linkID string) {
-	if config.Redis == nil {
+func (u *linkUpdate) set(column string, value any) {
+	u.args = append(u.args, value)
+	u.assignments = append(u.assignments, fmt.Sprintf("%s = $%d", column, len(u.args)))
+}
+
+func (u *linkUpdate) setNullableString(column string, value *string) {
+	if value == nil {
 		return
 	}
-
-	var hash string
-	var userID *string
-	var routeID *string
-
-	err := config.DB.QueryRow(
-		ctx,
-		`SELECT l.hash, l.user_id, u.route_id
-		 FROM short_links l
-		 LEFT JOIN users u ON l.user_id = u.id
-		 WHERE l.id = $1`,
-		linkID,
-	).Scan(&hash, &userID, &routeID)
-
-	if err != nil {
-		log.Printf("Warning: Failed to retrieve link info for cache invalidation: %v", err)
+	if *value == "" {
+		u.set(column, nil)
 		return
 	}
+	u.set(column, *value)
+}
 
-	var cacheKey string
-	if userID == nil {
-		cacheKey = fmt.Sprintf("link:r:%s", hash)
-	} else if routeID != nil {
-		cacheKey = fmt.Sprintf("link:@%s:%s", *routeID, hash)
-	} else {
-		return
+func (u *linkUpdate) exec(ctx context.Context, tx pgx.Tx, linkID string) error {
+	if len(u.assignments) == 0 {
+		return nil
 	}
 
-	if err := config.Redis.Del(ctx, cacheKey).Err(); err != nil {
-		log.Printf("Warning: Failed to invalidate cache key %s: %v", cacheKey, err)
-	} else {
-		log.Printf("Successfully invalidated cache key %s", cacheKey)
-	}
+	args := append(u.args, linkID)
+	query := fmt.Sprintf(
+		"UPDATE short_links SET %s WHERE id = $%d",
+		strings.Join(u.assignments, ", "), len(args),
+	)
+
+	_, err := tx.Exec(ctx, query, args...)
+	return err
 }
 
 func isValidURL(u string) bool {

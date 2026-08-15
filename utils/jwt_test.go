@@ -2,7 +2,35 @@ package utils
 
 import "testing"
 
+func TestJWTRequiresInitialization(t *testing.T) {
+	jwtKey = nil
+
+	if _, err := GenerateJWT("u", "e", "n"); err != ErrJWTNotInitialized {
+		t.Errorf("Expected ErrJWTNotInitialized, got %v", err)
+	}
+	if _, err := ValidateJWT("whatever"); err != ErrJWTNotInitialized {
+		t.Errorf("Expected ErrJWTNotInitialized, got %v", err)
+	}
+}
+
+func TestInitJWTRejectsMissingOrWeakSecret(t *testing.T) {
+	t.Setenv("JWT_SECRET", "")
+	if err := InitJWT(); err == nil {
+		t.Error("Expected an error when JWT_SECRET is unset")
+	}
+
+	t.Setenv("JWT_SECRET", "too-short")
+	if err := InitJWT(); err == nil {
+		t.Error("Expected an error when JWT_SECRET is too short")
+	}
+}
+
 func TestJWTGenerationAndValidation(t *testing.T) {
+	t.Setenv("JWT_SECRET", "test-secret-that-is-long-enough-to-pass")
+	if err := InitJWT(); err != nil {
+		t.Fatalf("Failed to initialize JWT: %v", err)
+	}
+
 	userID := "google-sub-12345"
 	email := "user@example.com"
 	name := "Test User"

@@ -9,9 +9,11 @@ import (
 	"math/rand"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
+	"vega-backend/clicklog"
 	"vega-backend/config"
 	"vega-backend/models"
 	"vega-backend/utils"
@@ -23,6 +25,49 @@ import (
 )
 
 var redirectSfGroup singleflight.Group
+
+const shortLinkColumns = `id, original_url, hash, user_id, password_hash, og_title, og_description, og_image, expires_at, is_one_time, is_active, fallback_url, is_ab_test, ios_url, android_url, desktop_url, is_geo_targeted, created_at`
+
+func scanShortLink(row pgx.Row, l *models.ShortLink, passwordHash **string) error {
+	return row.Scan(&l.ID, &l.OriginalURL, &l.Hash, &l.UserID, passwordHash, &l.OGTitle, &l.OGDescription,
+		&l.OGImage, &l.ExpiresAt, &l.IsOneTime, &l.IsActive, &l.FallbackURL, &l.IsABTest, &l.IOSURL,
+		&l.AndroidURL, &l.DesktopURL, &l.IsGeoTargeted, &l.CreatedAt)
+}
+
+func loadLinkRelations(ctx context.Context, l *models.ShortLink) {
+	l.ABDestinations = []models.ABDestination{}
+	l.GeoRules = []models.GeoRule{}
+
+	if l.IsABTest {
+		rows, err := config.DB.Query(ctx, "SELECT id, link_id, url, weight FROM link_destinations WHERE link_id = $1 ORDER BY id ASC", l.ID)
+		if err != nil {
+			log.Printf("Warning: Failed to load A/B destinations for link %d: %v", l.ID, err)
+		} else {
+			defer rows.Close()
+			for rows.Next() {
+				var dest models.ABDestination
+				if err := rows.Scan(&dest.ID, &dest.LinkID, &dest.URL, &dest.Weight); err == nil {
+					l.ABDestinations = append(l.ABDestinations, dest)
+				}
+			}
+		}
+	}
+
+	if l.IsGeoTargeted {
+		rows, err := config.DB.Query(ctx, "SELECT id, link_id, country_code, url FROM link_geo_rules WHERE link_id = $1 ORDER BY id ASC", l.ID)
+		if err != nil {
+			log.Printf("Warning: Failed to load geo rules for link %d: %v", l.ID, err)
+		} else {
+			defer rows.Close()
+			for rows.Next() {
+				var rule models.GeoRule
+				if err := rows.Scan(&rule.ID, &rule.LinkID, &rule.CountryCode, &rule.URL); err == nil {
+					l.GeoRules = append(l.GeoRules, rule)
+				}
+			}
+		}
+	}
+}
 
 func getShortLinkWithCache(ctx context.Context, cacheKey string, queryFunc func() (models.ShortLink, *string, error)) (models.ShortLink, error) {
 	if config.Redis != nil {
@@ -85,49 +130,23 @@ func RedirectNonMember(c fiber.Ctx) error {
 		hash = decoded
 	}
 
-	cacheKey := fmt.Sprintf("link:r:%s", hash)
+	cacheKey := anonymousLinkCacheKey(hash)
 	link, err := getShortLinkWithCache(context.Background(), cacheKey, func() (models.ShortLink, *string, error) {
 		var l models.ShortLink
 		var passwordHash *string
-		err := config.DB.QueryRow(
+		err := scanShortLink(config.DB.QueryRow(
 			context.Background(),
-			`SELECT id, original_url, hash, user_id, password_hash, og_title, og_description, og_image, expires_at, is_one_time, is_active, fallback_url, is_ab_test, ios_url, android_url, desktop_url, is_geo_targeted, created_at
+			`SELECT `+shortLinkColumns+`
 			 FROM short_links
 			 WHERE hash = $1 AND user_id IS NULL`,
 			hash,
-		).Scan(&l.ID, &l.OriginalURL, &l.Hash, &l.UserID, &passwordHash, &l.OGTitle, &l.OGDescription, &l.OGImage, &l.ExpiresAt, &l.IsOneTime, &l.IsActive, &l.FallbackURL, &l.IsABTest, &l.IOSURL, &l.AndroidURL, &l.DesktopURL, &l.IsGeoTargeted, &l.CreatedAt)
+		), &l, &passwordHash)
 
 		if err != nil {
 			return l, nil, err
 		}
 
-		l.ABDestinations = []models.ABDestination{}
-		l.GeoRules = []models.GeoRule{}
-
-		if l.IsABTest {
-			rows, err := config.DB.Query(context.Background(), "SELECT id, link_id, url, weight FROM link_destinations WHERE link_id = $1 ORDER BY id ASC", l.ID)
-			if err == nil {
-				defer rows.Close()
-				for rows.Next() {
-					var dest models.ABDestination
-					if err := rows.Scan(&dest.ID, &dest.LinkID, &dest.URL, &dest.Weight); err == nil {
-						l.ABDestinations = append(l.ABDestinations, dest)
-					}
-				}
-			}
-		}
-		if l.IsGeoTargeted {
-			rows, err := config.DB.Query(context.Background(), "SELECT id, link_id, country_code, url FROM link_geo_rules WHERE link_id = $1 ORDER BY id ASC", l.ID)
-			if err == nil {
-				defer rows.Close()
-				for rows.Next() {
-					var rule models.GeoRule
-					if err := rows.Scan(&rule.ID, &rule.LinkID, &rule.CountryCode, &rule.URL); err == nil {
-						l.GeoRules = append(l.GeoRules, rule)
-					}
-				}
-			}
-		}
+		loadLinkRelations(context.Background(), &l)
 
 		return l, passwordHash, nil
 	})
@@ -155,60 +174,25 @@ func RedirectMember(c fiber.Ctx) error {
 	}
 
 	cleanRouteID := strings.TrimPrefix(routeIDParam, "@")
-	cacheKey := fmt.Sprintf("link:@%s:%s", cleanRouteID, hash)
+	cacheKey := memberLinkCacheKey(cleanRouteID, hash)
 
 	link, err := getShortLinkWithCache(context.Background(), cacheKey, func() (models.ShortLink, *string, error) {
-		var userID string
-		err := config.DB.QueryRow(
-			context.Background(),
-			"SELECT id FROM users WHERE route_id = $1",
-			cleanRouteID,
-		).Scan(&userID)
-		if err != nil {
-			return models.ShortLink{}, nil, err
-		}
-
 		var l models.ShortLink
 		var passwordHash *string
-		err = config.DB.QueryRow(
+		err := scanShortLink(config.DB.QueryRow(
 			context.Background(),
-			`SELECT id, original_url, hash, user_id, password_hash, og_title, og_description, og_image, expires_at, is_one_time, is_active, fallback_url, is_ab_test, ios_url, android_url, desktop_url, is_geo_targeted, created_at
-			 FROM short_links
-			 WHERE hash = $1 AND user_id = $2`,
-			hash, userID,
-		).Scan(&l.ID, &l.OriginalURL, &l.Hash, &l.UserID, &passwordHash, &l.OGTitle, &l.OGDescription, &l.OGImage, &l.ExpiresAt, &l.IsOneTime, &l.IsActive, &l.FallbackURL, &l.IsABTest, &l.IOSURL, &l.AndroidURL, &l.DesktopURL, &l.IsGeoTargeted, &l.CreatedAt)
+			`SELECT l.`+strings.ReplaceAll(shortLinkColumns, ", ", ", l.")+`
+			 FROM short_links l
+			 JOIN users u ON u.id = l.user_id
+			 WHERE u.route_id = $1 AND l.hash = $2`,
+			cleanRouteID, hash,
+		), &l, &passwordHash)
 
 		if err != nil {
 			return l, nil, err
 		}
 
-		l.ABDestinations = []models.ABDestination{}
-		l.GeoRules = []models.GeoRule{}
-
-		if l.IsABTest {
-			rows, err := config.DB.Query(context.Background(), "SELECT id, link_id, url, weight FROM link_destinations WHERE link_id = $1 ORDER BY id ASC", l.ID)
-			if err == nil {
-				defer rows.Close()
-				for rows.Next() {
-					var dest models.ABDestination
-					if err := rows.Scan(&dest.ID, &dest.LinkID, &dest.URL, &dest.Weight); err == nil {
-						l.ABDestinations = append(l.ABDestinations, dest)
-					}
-				}
-			}
-		}
-		if l.IsGeoTargeted {
-			rows, err := config.DB.Query(context.Background(), "SELECT id, link_id, country_code, url FROM link_geo_rules WHERE link_id = $1 ORDER BY id ASC", l.ID)
-			if err == nil {
-				defer rows.Close()
-				for rows.Next() {
-					var rule models.GeoRule
-					if err := rows.Scan(&rule.ID, &rule.LinkID, &rule.CountryCode, &rule.URL); err == nil {
-						l.GeoRules = append(l.GeoRules, rule)
-					}
-				}
-			}
-		}
+		loadLinkRelations(context.Background(), &l)
 
 		return l, passwordHash, nil
 	})
@@ -224,14 +208,18 @@ func RedirectMember(c fiber.Ctx) error {
 }
 
 func VerifyPassword(c fiber.Ctx) error {
-	linkID := c.Params("id")
+	linkID, err := strconv.Atoi(c.Params("id"))
+	if err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Invalid link ID"})
+	}
+
 	var req models.VerifyPasswordRequest
 	if err := c.Bind().JSON(&req); err != nil {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Invalid request body"})
 	}
 
 	var passwordHash string
-	err := config.DB.QueryRow(
+	err = config.DB.QueryRow(
 		context.Background(),
 		"SELECT password_hash FROM short_links WHERE id = $1 AND password_hash IS NOT NULL",
 		linkID,
@@ -247,11 +235,18 @@ func VerifyPassword(c fiber.Ctx) error {
 	if err := bcrypt.CompareHashAndPassword([]byte(passwordHash), []byte(req.Password)); err != nil {
 		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "Incorrect password"})
 	}
+
+	token, err := utils.SignPasswordToken(linkID, utils.PasswordAuthTTL)
+	if err != nil {
+		log.Printf("Failed to sign password auth token: %v", err)
+		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to issue access token"})
+	}
+
 	c.Cookie(&fiber.Cookie{
-		Name:     fmt.Sprintf("pwd_auth_%s", linkID),
-		Value:    "authorized",
+		Name:     utils.PasswordAuthCookieName(linkID),
+		Value:    token,
 		Path:     "/",
-		Expires:  time.Now().Add(1 * time.Hour),
+		Expires:  time.Now().Add(utils.PasswordAuthTTL),
 		HTTPOnly: true,
 		Secure:   true,
 		SameSite: "None",
@@ -267,30 +262,7 @@ func executeRedirect(c fiber.Ctx, link models.ShortLink) error {
 	}
 
 	if !link.IsActive {
-		if link.FallbackURL != nil && *link.FallbackURL != "" {
-			return c.Redirect().Status(fiber.StatusFound).To(*link.FallbackURL)
-		}
-		c.Set("Content-Type", "text/html; charset=utf-8")
-		return c.Status(fiber.StatusGone).SendString(`<!DOCTYPE html>
-<html>
-<head>
-  <meta charset="utf-8">
-  <title>Link Burned - Vega</title>
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <script src="https://cdn.tailwindcss.com"></script>
-</head>
-<body class="bg-zinc-950 text-zinc-100 min-h-screen flex items-center justify-center p-6 font-sans">
-  <div class="max-w-md w-full text-center space-y-4 border border-zinc-800/80 bg-zinc-900/40 backdrop-blur-xl p-8 rounded-3xl shadow-2xl">
-    <div class="mx-auto text-amber-500 bg-amber-950/20 w-fit p-4 rounded-full border border-amber-500/20">
-      <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor" class="w-8 h-8">
-        <path stroke-linecap="round" stroke-linejoin="round" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
-      </svg>
-    </div>
-    <h1 class="text-2xl font-bold tracking-tight">This Link Has Been Burned</h1>
-    <p class="text-zinc-400 text-sm">This was a one-time use link, and it has already been accessed and burned.</p>
-  </div>
-</body>
-</html>`)
+		return renderBurnedResponse(c, link)
 	}
 
 	if link.ExpiresAt != nil && time.Now().After(*link.ExpiresAt) {
@@ -321,10 +293,7 @@ func executeRedirect(c fiber.Ctx, link models.ShortLink) error {
 	}
 
 	if link.HasPassword {
-		cookieName := fmt.Sprintf("pwd_auth_%d", link.ID)
-		cookieValue := c.Cookies(cookieName)
-
-		if cookieValue != "authorized" {
+		if !utils.VerifyPasswordToken(link.ID, c.Cookies(utils.PasswordAuthCookieName(link.ID))) {
 			originalPath := c.OriginalURL()
 			passwordPromptURL := fmt.Sprintf("%s/verify-password/%d?redirect=%s", frontendURL, link.ID, url.QueryEscape(originalPath))
 
@@ -337,22 +306,19 @@ func executeRedirect(c fiber.Ctx, link models.ShortLink) error {
 	}
 
 	if link.IsOneTime {
-		_, err := config.DB.Exec(context.Background(), "UPDATE short_links SET is_active = false WHERE id = $1", link.ID)
+		burned := false
+		tag, err := config.DB.Exec(context.Background(), "UPDATE short_links SET is_active = false WHERE id = $1 AND is_active = true", link.ID)
 		if err != nil {
 			log.Printf("Error updating one-time link is_active status: %v", err)
-		}
-
-		cacheKey := ""
-		if link.UserID != nil {
-			var routeID string
-			_ = config.DB.QueryRow(context.Background(), "SELECT route_id FROM users WHERE id = $1", *link.UserID).Scan(&routeID)
-			cacheKey = fmt.Sprintf("link:@%s:%s", routeID, link.Hash)
 		} else {
-			cacheKey = fmt.Sprintf("link:r:%s", link.Hash)
+			burned = tag.RowsAffected() == 1
 		}
 
-		if config.Redis != nil {
-			_ = config.Redis.Del(context.Background(), cacheKey).Err()
+		invalidateLinkCacheByHash(context.Background(), link.UserID, link.Hash)
+
+		if err == nil && !burned {
+			link.IsActive = false
+			return renderBurnedResponse(c, link)
 		}
 	}
 
@@ -381,9 +347,12 @@ func determineRedirectTarget(c fiber.Ctx, link models.ShortLink) string {
 	}
 
 	if link.IsGeoTargeted && len(link.GeoRules) > 0 {
-		country := c.Query("country")
-		if country == "" {
-			country = c.Get("X-Mock-Country")
+		country := ""
+		if geoOverrideEnabled() {
+			country = c.Query("country")
+			if country == "" {
+				country = c.Get("X-Mock-Country")
+			}
 		}
 		if country == "" {
 			country = c.Get("CF-IPCountry")
@@ -417,6 +386,38 @@ func determineRedirectTarget(c fiber.Ctx, link models.ShortLink) string {
 	}
 
 	return link.OriginalURL
+}
+
+func renderBurnedResponse(c fiber.Ctx, link models.ShortLink) error {
+	if link.FallbackURL != nil && *link.FallbackURL != "" {
+		return c.Redirect().Status(fiber.StatusFound).To(*link.FallbackURL)
+	}
+
+	c.Set("Content-Type", "text/html; charset=utf-8")
+	return c.Status(fiber.StatusGone).SendString(`<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Link Burned - Vega</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-zinc-950 text-zinc-100 min-h-screen flex items-center justify-center p-6 font-sans">
+  <div class="max-w-md w-full text-center space-y-4 border border-zinc-800/80 bg-zinc-900/40 backdrop-blur-xl p-8 rounded-3xl shadow-2xl">
+    <div class="mx-auto text-amber-500 bg-amber-950/20 w-fit p-4 rounded-full border border-amber-500/20">
+      <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor" class="w-8 h-8">
+        <path stroke-linecap="round" stroke-linejoin="round" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
+      </svg>
+    </div>
+    <h1 class="text-2xl font-bold tracking-tight">This Link Has Been Burned</h1>
+    <p class="text-zinc-400 text-sm">This was a one-time use link, and it has already been accessed and burned.</p>
+  </div>
+</body>
+</html>`)
+}
+
+func geoOverrideEnabled() bool {
+	return strings.EqualFold(strings.TrimSpace(os.Getenv("ALLOW_GEO_OVERRIDE")), "true")
 }
 
 func getDeviceType(ua string) string {
@@ -560,31 +561,20 @@ func logClickAsync(c fiber.Ctx, linkID int) {
 		return
 	}
 
-	ua := c.Get("User-Agent")
+	browser, osName := utils.ParseUserAgent(c.Get("User-Agent"))
+
 	referrer := c.Get("Referer")
-	browser, osName := utils.ParseUserAgent(ua)
+	if referrer == "" {
+		referrer = "Direct"
+	} else if u, err := url.Parse(referrer); err == nil && u.Host != "" {
+		referrer = u.Host
+	}
 
-	go func(lid int, br, osn, ref string) {
-		if ref == "" {
-			ref = "Direct"
-		} else {
-			if u, err := url.Parse(ref); err == nil && u.Host != "" {
-				ref = u.Host
-			}
-		}
-
-		if config.CH != nil {
-			err := config.CH.Exec(
-				context.Background(),
-				`INSERT INTO click_logs (link_id, clicked_at, browser, os, referrer)
-				 VALUES (?, ?, ?, ?, ?)`,
-				int32(lid), time.Now().UTC(), br, osn, ref,
-			)
-			if err != nil {
-				log.Printf("Failed to record ClickHouse click log: %v", err)
-			}
-		} else {
-			log.Println("Warning: ClickHouse connection is nil, skipping click logging")
-		}
-	}(linkID, browser, osName, referrer)
+	clicklog.Record(clicklog.Event{
+		LinkID:    int32(linkID),
+		ClickedAt: time.Now().UTC(),
+		Browser:   browser,
+		OS:        osName,
+		Referrer:  referrer,
+	})
 }
