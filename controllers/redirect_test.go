@@ -193,6 +193,25 @@ func TestDetermineRedirectTarget(t *testing.T) {
 		}
 	})
 
+	t.Run("Geo header is configurable", func(t *testing.T) {
+		t.Setenv("ALLOW_GEO_OVERRIDE", "")
+		t.Setenv("COUNTRY_HEADER", "X-Vercel-IP-Country")
+
+		req := httptest.NewRequest(http.MethodGet, "/test-geo", nil)
+		req.Header.Set("X-Vercel-IP-Country", "US")
+		// The default header must stop being trusted once another is configured,
+		// or a client could pick its own country by sending CF-IPCountry.
+		req.Header.Set("CF-IPCountry", "TW")
+		resp, err := app.Test(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		if target := string(body); target != "https://google.com/us" {
+			t.Errorf("Expected https://google.com/us, got %q", target)
+		}
+	})
+
 	t.Run("A/B Redirection", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/test-ab", nil)
 		resp, err := app.Test(req)

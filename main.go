@@ -19,6 +19,7 @@ import (
 	"vega/config"
 	"vega/controllers"
 	"vega/middlewares"
+	"vega/uploadstore"
 	"vega/utils"
 )
 
@@ -33,6 +34,18 @@ func main() {
 
 	if err := utils.InitJWT(); err != nil {
 		log.Fatalf("Failed to initialize JWT signing key: %v", err)
+	}
+
+	if err := config.CheckAnalyticsStore(); err != nil {
+		log.Fatalf("Invalid analytics configuration: %v", err)
+	}
+
+	if err := uploadstore.Init(); err != nil {
+		log.Fatalf("Invalid upload storage configuration: %v", err)
+	}
+
+	if err := controllers.CheckUploadLimits(); err != nil {
+		log.Fatalf("Invalid upload limit configuration: %v", err)
 	}
 
 	dbPool := config.InitDB()
@@ -86,10 +99,16 @@ func main() {
 
 func buildApp() *fiber.App {
 	proxyHeader := os.Getenv("PROXY_HEADER")
+	behindProxy := proxyHeader != ""
 	app := fiber.New(fiber.Config{
-		AppName:     "Vega Backend",
-		TrustProxy:  proxyHeader != "",
-		ProxyHeader: proxyHeader,
+		AppName:          "Vega Backend",
+		TrustProxy:       behindProxy,
+		TrustProxyConfig: middlewares.TrustedProxyConfig(),
+		ProxyHeader:      proxyHeader,
+		// X-Forwarded-For can carry a chain; validation makes c.IP() the first
+		// real address in it rather than the raw header.
+		EnableIPValidation: behindProxy,
+		BodyLimit:          controllers.RequestBodyLimit(),
 	})
 
 	app.Use(recover.New())
@@ -115,7 +134,11 @@ func buildApp() *fiber.App {
 		AllowCredentials: true,
 	}))
 
-	app.Get("/uploads/*", static.New(controllers.UploadsDir()))
+	// Only local storage is served from here; a bucket serves its own files
+	// from S3_PUBLIC_URL.
+	if dir, ok := uploadstore.Current().LocalDir(); ok {
+		app.Get("/uploads/*", static.New(dir))
+	}
 
 	app.Get("/r/:hash", controllers.RedirectNonMember)
 	app.Get("/:route_id/:hash", controllers.RedirectMember)

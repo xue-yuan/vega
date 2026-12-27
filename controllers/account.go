@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"log"
-	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -13,6 +11,7 @@ import (
 	"vega/config"
 	"vega/models"
 	"vega/session"
+	"vega/uploadstore"
 	"vega/utils"
 
 	"github.com/gofiber/fiber/v3"
@@ -225,8 +224,9 @@ func DeleteAccount(c fiber.Ctx) error {
 		clicklog.ScheduleDeletion(int32(linkID))
 	}
 
+	store := uploadstore.Current()
 	for _, filename := range filenames {
-		if err := os.Remove(filepath.Join(UploadsDir(), filepath.Base(filename))); err != nil && !os.IsNotExist(err) {
+		if err := store.Delete(ctx, filename); err != nil {
 			log.Printf("Warning: Failed to remove upload %s during account deletion: %v", filename, err)
 		}
 	}

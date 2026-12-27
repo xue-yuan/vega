@@ -224,3 +224,39 @@ func TestConsumeDeletionsFlushesOnShutdown(t *testing.T) {
 		t.Error("Expected pending deletions to be flushed on shutdown")
 	}
 }
+
+func TestConsumeRetentionSweepsAtStartAndStops(t *testing.T) {
+	sweeps := make(chan struct{}, 4)
+	done := make(chan struct{})
+	finished := make(chan struct{})
+
+	go func() {
+		defer close(finished)
+		consumeRetention(time.Hour, done, func() { sweeps <- struct{}{} })
+	}()
+
+	select {
+	case <-sweeps:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Expected a sweep as soon as the loop starts")
+	}
+
+	close(done)
+	select {
+	case <-finished:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Retention loop did not stop when done was closed")
+	}
+}
+
+func TestSyncRecordWithoutStoreIsNoOp(t *testing.T) {
+	syncWrites.Store(true)
+	t.Cleanup(func() { syncWrites.Store(false) })
+
+	before := inserted.Load() + failed.Load()
+	Record(Event{LinkID: 1})
+
+	if inserted.Load()+failed.Load() != before {
+		t.Error("Expected no write attempt without a connected analytics store")
+	}
+}

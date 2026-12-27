@@ -23,6 +23,9 @@ func HandleReadiness(c fiber.Ctx) error {
 		"postgres":   "ok",
 		"redis":      "disabled",
 		"clickhouse": "disabled",
+		// Which database click logs go to, so a deployment that meant to use
+		// ClickHouse but is writing to Postgres (or the reverse) shows it here.
+		"analytics": config.AnalyticsStore(),
 	}
 	ready := true
 

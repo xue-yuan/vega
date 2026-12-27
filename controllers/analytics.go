@@ -66,8 +66,47 @@ func newLinkStats() linkStats {
 func queryLinkStats(ctx context.Context, linkID int32, since time.Time, days int) (linkStats, error) {
 	stats := newLinkStats()
 
-	if config.CH == nil {
+	if !config.AnalyticsEnabled() {
 		return stats, nil
+	}
+
+	store := config.AnalyticsStore()
+	query, args := linkStatsQuery(store, linkID, since)
+
+	var rows statsRows
+	if store == config.AnalyticsPostgres {
+		pgRows, err := config.DB.Query(ctx, query, args...)
+		if err != nil {
+			return stats, err
+		}
+		defer pgRows.Close()
+		rows = pgRows
+	} else {
+		chRows, err := config.CH.Query(ctx, query, args...)
+		if err != nil {
+			return stats, err
+		}
+		defer chRows.Close()
+		rows = chRows
+	}
+
+	collected, err := collectLinkStats(rows)
+	if err != nil {
+		return collected, err
+	}
+
+	collected.windowDays = days
+	return collected, nil
+}
+
+// linkStatsQuery builds the one round trip behind the analytics view for the
+// given store. The SQL is shared; only the day bucketing and the placeholder
+// syntax differ between ClickHouse and Postgres.
+func linkStatsQuery(store string, linkID int32, since time.Time) (string, []any) {
+	// Both bucket in UTC to match the date keys trendWindow generates.
+	day := "formatDateTime(clicked_at, '%Y-%m-%d')"
+	if store == config.AnalyticsPostgres {
+		day = "to_char(clicked_at AT TIME ZONE 'UTC', 'YYYY-MM-DD')"
 	}
 
 	// Total is deliberately unfiltered (lifetime clicks) while everything else
@@ -75,11 +114,11 @@ func queryLinkStats(ctx context.Context, linkID int32, since time.Time, days int
 	// instead of showing a lifetime total next to windowed breakdowns that never
 	// add up to it.
 	parts := []string{
-		`(SELECT 'total' AS dimension, '' AS name, count() AS value
+		`(SELECT 'total' AS dimension, '' AS name, count(*) AS value
 		    FROM click_logs WHERE link_id = ?)`,
-		`(SELECT 'window' AS dimension, '' AS name, count() AS value
+		`(SELECT 'window' AS dimension, '' AS name, count(*) AS value
 		    FROM click_logs WHERE link_id = ? AND clicked_at >= ?)`,
-		`(SELECT 'trend' AS dimension, formatDateTime(clicked_at, '%Y-%m-%d') AS name, count() AS value
+		`(SELECT 'trend' AS dimension, ` + day + ` AS name, count(*) AS value
 		    FROM click_logs WHERE link_id = ? AND clicked_at >= ?
 		    GROUP BY name)`,
 	}
@@ -95,7 +134,7 @@ func queryLinkStats(ctx context.Context, linkID int32, since time.Time, days int
 		{dimDestination, "destination"},
 	} {
 		parts = append(parts, fmt.Sprintf(
-			`(SELECT '%s' AS dimension, %s AS name, count() AS value
+			`(SELECT '%s' AS dimension, %s AS name, count(*) AS value
 			    FROM click_logs WHERE link_id = ? AND clicked_at >= ? AND %s != ''
 			    GROUP BY name ORDER BY value DESC LIMIT %d)`,
 			d.dimension, d.column, d.column, distributionLimit,
@@ -103,19 +142,29 @@ func queryLinkStats(ctx context.Context, linkID int32, since time.Time, days int
 		args = append(args, linkID, since)
 	}
 
-	rows, err := config.CH.Query(ctx, strings.Join(parts, "\n UNION ALL\n"), args...)
-	if err != nil {
-		return stats, err
-	}
-	defer rows.Close()
-
-	collected, err := collectLinkStats(rows)
-	if err != nil {
-		return collected, err
+	query := strings.Join(parts, "\n UNION ALL\n")
+	if store == config.AnalyticsPostgres {
+		query = numberPlaceholders(query)
 	}
 
-	collected.windowDays = days
-	return collected, nil
+	return query, args
+}
+
+// numberPlaceholders rewrites ClickHouse-style ? placeholders as Postgres $1,
+// $2, ... in order. Only for queries built in this file, none of which contain
+// a literal question mark.
+func numberPlaceholders(query string) string {
+	var b strings.Builder
+	n := 0
+	for _, r := range query {
+		if r == '?' {
+			n++
+			b.WriteString("$" + strconv.Itoa(n))
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
 }
 
 // distributionLimit caps each breakdown so a link with thousands of referrers
@@ -212,7 +261,7 @@ func GetLinkAnalytics(c fiber.Ctx) error {
 
 	stats, err := queryLinkStats(context.Background(), int32(linkID), trendStart, days)
 	if err != nil {
-		log.Printf("Failed to query analytics from ClickHouse: %v", err)
+		log.Printf("Failed to query analytics from %s: %v", config.AnalyticsStore(), err)
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Analytics database error"})
 	}
 
@@ -291,7 +340,7 @@ func ExportLinkAnalytics(c fiber.Ctx) error {
 		return resp
 	}
 
-	if config.CH == nil {
+	if !config.AnalyticsEnabled() {
 		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{
 			"error": "Analytics storage is unavailable, so there is nothing to export",
 		})
@@ -304,20 +353,12 @@ func ExportLinkAnalytics(c fiber.Ctx) error {
 
 	since, _ := trendWindow(time.Now(), days)
 
-	rows, err := config.CH.Query(
-		context.Background(),
-		`SELECT clicked_at, browser, os, device, country, referrer, destination, rule
-		   FROM click_logs
-		  WHERE link_id = ? AND clicked_at >= ?
-		  ORDER BY clicked_at DESC
-		  LIMIT ?`,
-		int32(linkID), since, maxExportRows,
-	)
+	rows, closeRows, err := queryClickRows(context.Background(), int32(linkID), since)
 	if err != nil {
 		log.Printf("Failed to export click logs for link %d: %v", linkID, err)
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Analytics database error"})
 	}
-	defer rows.Close()
+	defer closeRows()
 
 	var buf bytes.Buffer
 	writer := csv.NewWriter(&buf)
@@ -352,6 +393,31 @@ func ExportLinkAnalytics(c fiber.Ctx) error {
 	c.Set("Content-Disposition", `attachment; filename="`+filename+`"`)
 
 	return c.Send(buf.Bytes())
+}
+
+const exportQuery = `SELECT clicked_at, browser, os, device, country, referrer, destination, rule
+	   FROM click_logs
+	  WHERE link_id = ? AND clicked_at >= ?
+	  ORDER BY clicked_at DESC
+	  LIMIT ?`
+
+// queryClickRows returns the raw rows behind an export from whichever store is
+// configured, plus the matching close function (the two drivers' Close
+// signatures differ).
+func queryClickRows(ctx context.Context, linkID int32, since time.Time) (statsRows, func(), error) {
+	if config.AnalyticsStore() == config.AnalyticsPostgres {
+		rows, err := config.DB.Query(ctx, numberPlaceholders(exportQuery), linkID, since, maxExportRows)
+		if err != nil {
+			return nil, nil, err
+		}
+		return rows, rows.Close, nil
+	}
+
+	rows, err := config.CH.Query(ctx, exportQuery, linkID, since, maxExportRows)
+	if err != nil {
+		return nil, nil, err
+	}
+	return rows, func() { _ = rows.Close() }, nil
 }
 
 // sanitizeFilenamePart keeps a user-controlled value from breaking out of the

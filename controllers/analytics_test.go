@@ -2,6 +2,8 @@ package controllers
 
 import (
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 )
@@ -162,5 +164,41 @@ func TestCollectLinkStatsPropagatesRowError(t *testing.T) {
 	want := errors.New("clickhouse exploded")
 	if _, err := collectLinkStats(&fakeStatsRows{err: want}); !errors.Is(err, want) {
 		t.Errorf("Expected the row error to propagate, got %v", err)
+	}
+}
+
+func TestLinkStatsQueryPerStore(t *testing.T) {
+	since := time.Date(2026, 8, 8, 0, 0, 0, 0, time.UTC)
+
+	chQuery, chArgs := linkStatsQuery("clickhouse", 7, since)
+	pgQuery, pgArgs := linkStatsQuery("postgres", 7, since)
+
+	if len(chArgs) != len(pgArgs) {
+		t.Fatalf("Both stores should bind the same arguments, got %d and %d", len(chArgs), len(pgArgs))
+	}
+	if n := strings.Count(chQuery, "?"); n != len(chArgs) {
+		t.Errorf("ClickHouse query has %d placeholders for %d arguments", n, len(chArgs))
+	}
+
+	if strings.Contains(pgQuery, "?") {
+		t.Error("Postgres query still contains ? placeholders")
+	}
+	last := fmt.Sprintf("$%d", len(pgArgs))
+	if !strings.Contains(pgQuery, last) || strings.Contains(pgQuery, fmt.Sprintf("$%d", len(pgArgs)+1)) {
+		t.Errorf("Expected Postgres placeholders to run $1..%s", last)
+	}
+
+	if !strings.Contains(chQuery, "formatDateTime(") || strings.Contains(chQuery, "to_char(") {
+		t.Error("ClickHouse query should bucket days with formatDateTime")
+	}
+	if !strings.Contains(pgQuery, "to_char(clicked_at AT TIME ZONE 'UTC'") || strings.Contains(pgQuery, "formatDateTime(") {
+		t.Error("Postgres query should bucket days with to_char in UTC")
+	}
+}
+
+func TestNumberPlaceholders(t *testing.T) {
+	got := numberPlaceholders("a = ? AND b >= ? LIMIT ?")
+	if want := "a = $1 AND b >= $2 LIMIT $3"; got != want {
+		t.Errorf("got %q, want %q", got, want)
 	}
 }

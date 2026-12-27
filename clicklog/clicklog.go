@@ -5,6 +5,7 @@ import (
 	"log"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -35,14 +36,33 @@ var (
 	startOnce sync.Once
 	stopOnce  sync.Once
 
+	// syncWrites makes Record insert each click before returning instead of
+	// queueing it. See CLICK_LOG_SYNC.
+	syncWrites atomic.Bool
+
 	dropped  atomic.Uint64
 	inserted atomic.Uint64
 	failed   atomic.Uint64
 
 	pendingDeletesMu sync.Mutex
 	pendingDeletes   map[int32]struct{}
-	deletesDone      chan struct{}
+
+	// done stops the background loops (ClickHouse deletions, Postgres
+	// retention) when the logger shuts down.
+	done chan struct{}
 )
+
+// syncWriteTimeout bounds a synchronous insert. It sits on the redirect path,
+// so a slow database must cost the visitor a little latency, not the redirect.
+const syncWriteTimeout = 3 * time.Second
+
+// retentionSweepInterval is how often old Postgres click rows are deleted.
+// ClickHouse needs no sweep: its table TTL drops expired parts by itself.
+const retentionSweepInterval = time.Hour
+
+func envBool(key string) bool {
+	return strings.EqualFold(strings.TrimSpace(os.Getenv(key)), "true")
+}
 
 func envInt(key string, fallback int) int {
 	raw := os.Getenv(key)
@@ -60,12 +80,45 @@ func envInt(key string, fallback int) int {
 }
 
 func Start() {
-	if config.CH == nil {
-		log.Println("Warning: ClickHouse unavailable, click logging is disabled")
+	store := config.AnalyticsStore()
+	if !config.AnalyticsEnabled() {
+		log.Printf("Warning: analytics store %s unavailable, click logging is disabled", store)
 		return
 	}
 
 	startOnce.Do(func() {
+		done = make(chan struct{})
+
+		if store == config.AnalyticsPostgres {
+			retentionDays := config.ClickLogRetentionDays()
+			workersWG.Add(1)
+			go func() {
+				defer workersWG.Done()
+				consumeRetention(retentionSweepInterval, done, func() { sweepExpiredPostgres(retentionDays) })
+			}()
+		}
+
+		if store == config.AnalyticsClickHouse {
+			deleteInterval := time.Duration(envInt("CLICK_LOG_DELETE_INTERVAL_SEC", 300)) * time.Second
+			pendingDeletesMu.Lock()
+			pendingDeletes = map[int32]struct{}{}
+			pendingDeletesMu.Unlock()
+			workersWG.Add(1)
+			go func() {
+				defer workersWG.Done()
+				consumeDeletions(deleteInterval, done, flushDeletions)
+			}()
+		}
+
+		// On a serverless host an instance can be frozen or reclaimed as soon as
+		// the response is sent, taking anything still queued in memory with it.
+		// There each click is written before the redirect returns.
+		if envBool("CLICK_LOG_SYNC") {
+			syncWrites.Store(true)
+			log.Printf("Click logger started (store=%s, synchronous writes)", store)
+			return
+		}
+
 		queueSize := envInt("CLICK_LOG_QUEUE_SIZE", 10000)
 		batchSize := envInt("CLICK_LOG_BATCH_SIZE", 500)
 		workers := envInt("CLICK_LOG_WORKERS", 2)
@@ -80,21 +133,17 @@ func Start() {
 			}()
 		}
 
-		deleteInterval := time.Duration(envInt("CLICK_LOG_DELETE_INTERVAL_SEC", 300)) * time.Second
-		pendingDeletes = map[int32]struct{}{}
-		deletesDone = make(chan struct{})
-		workersWG.Add(1)
-		go func() {
-			defer workersWG.Done()
-			consumeDeletions(deleteInterval, deletesDone, flushDeletions)
-		}()
-
-		log.Printf("Click logger started (queue=%d batch=%d workers=%d flush=%s delete_interval=%s)",
-			queueSize, batchSize, workers, flushInterval, deleteInterval)
+		log.Printf("Click logger started (store=%s queue=%d batch=%d workers=%d flush=%s)",
+			store, queueSize, batchSize, workers, flushInterval)
 	})
 }
 
 func Record(e Event) {
+	if syncWrites.Load() {
+		write([]Event{e}, syncWriteTimeout)
+		return
+	}
+
 	queueMu.RLock()
 	defer queueMu.RUnlock()
 
@@ -112,16 +161,20 @@ func Record(e Event) {
 }
 
 func Stop() {
-	if queue == nil {
+	if queue == nil && done == nil {
 		return
 	}
 
 	stopOnce.Do(func() {
+		syncWrites.Store(false)
+
 		queueMu.Lock()
 		stopped = true
-		close(queue)
-		if deletesDone != nil {
-			close(deletesDone)
+		if queue != nil {
+			close(queue)
+		}
+		if done != nil {
+			close(done)
 		}
 		queueMu.Unlock()
 
@@ -159,8 +212,11 @@ func consume(in <-chan Event, batchSize int, flushInterval time.Duration, sink f
 	}
 }
 
+// ScheduleDeletion queues a link's click rows for removal from ClickHouse.
+// Postgres needs nothing here: its click_logs rows go with the link through
+// ON DELETE CASCADE.
 func ScheduleDeletion(linkID int32) {
-	if config.CH == nil {
+	if config.AnalyticsStore() != config.AnalyticsClickHouse || config.CH == nil {
 		return
 	}
 
@@ -221,14 +277,27 @@ func flushDeletions(linkIDs []int32) {
 	log.Printf("Scheduled ClickHouse deletion of click logs for %d link(s)", len(linkIDs))
 }
 
+// flush writes one batch drained from the queue.
 func flush(events []Event) {
-	if len(events) == 0 || config.CH == nil {
+	write(events, 30*time.Second)
+}
+
+func write(events []Event, timeout time.Duration) {
+	if len(events) == 0 || !config.AnalyticsEnabled() {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
+	if config.AnalyticsStore() == config.AnalyticsPostgres {
+		writePostgres(ctx, events)
+		return
+	}
+	writeClickHouse(ctx, events)
+}
+
+func writeClickHouse(ctx context.Context, events []Event) {
 	batch, err := config.CH.PrepareBatch(ctx, "INSERT INTO click_logs (link_id, clicked_at, browser, os, referrer, destination, rule, device, country)")
 	if err != nil {
 		failed.Add(uint64(len(events)))
@@ -250,4 +319,75 @@ func flush(events []Event) {
 	}
 
 	inserted.Add(uint64(len(events)))
+}
+
+// insertPostgresClicks takes the batch as parallel arrays, so one statement
+// carries any number of rows. The EXISTS filter drops clicks on a link deleted
+// while they sat in the queue; without it the foreign key would reject the
+// whole batch over one stale row.
+const insertPostgresClicks = `
+	INSERT INTO click_logs (link_id, clicked_at, browser, os, referrer, destination, rule, device, country)
+	SELECT e.link_id, e.clicked_at, e.browser, e.os, e.referrer, e.destination, e.rule, e.device, e.country
+	  FROM unnest($1::int[], $2::timestamptz[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[], $9::text[])
+	       AS e(link_id, clicked_at, browser, os, referrer, destination, rule, device, country)
+	 WHERE EXISTS (SELECT 1 FROM short_links l WHERE l.id = e.link_id)`
+
+func writePostgres(ctx context.Context, events []Event) {
+	n := len(events)
+	linkIDs := make([]int32, n)
+	clickedAt := make([]time.Time, n)
+	browsers, oses, referrers := make([]string, n), make([]string, n), make([]string, n)
+	destinations, rules, devices, countries := make([]string, n), make([]string, n), make([]string, n), make([]string, n)
+
+	for i, e := range events {
+		linkIDs[i], clickedAt[i] = e.LinkID, e.ClickedAt
+		browsers[i], oses[i], referrers[i] = e.Browser, e.OS, e.Referrer
+		destinations[i], rules[i], devices[i], countries[i] = e.Destination, e.Rule, e.Device, e.Country
+	}
+
+	tag, err := config.DB.Exec(ctx, insertPostgresClicks,
+		linkIDs, clickedAt, browsers, oses, referrers, destinations, rules, devices, countries)
+	if err != nil {
+		failed.Add(uint64(n))
+		log.Printf("Failed to insert %d click(s) into Postgres: %v", n, err)
+		return
+	}
+
+	inserted.Add(uint64(tag.RowsAffected()))
+}
+
+func consumeRetention(interval time.Duration, done <-chan struct{}, sweep func()) {
+	sweep()
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ticker.C:
+			sweep()
+		case <-done:
+			return
+		}
+	}
+}
+
+func sweepExpiredPostgres(retentionDays int) {
+	if config.DB == nil {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	tag, err := config.DB.Exec(ctx,
+		"DELETE FROM click_logs WHERE clicked_at < now() - make_interval(days => $1)", retentionDays)
+	if err != nil {
+		log.Printf("Failed to delete expired click logs: %v", err)
+		return
+	}
+
+	if n := tag.RowsAffected(); n > 0 {
+		log.Printf("Deleted %d click log row(s) older than %d days", n, retentionDays)
+	}
 }

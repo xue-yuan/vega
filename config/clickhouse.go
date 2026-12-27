@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"strconv"
 	"time"
 
 	"github.com/ClickHouse/clickhouse-go/v2"
@@ -15,6 +14,11 @@ import (
 var CH driver.Conn
 
 func InitClickHouse() driver.Conn {
+	if AnalyticsStore() != AnalyticsClickHouse {
+		log.Printf("ClickHouse not used: ANALYTICS_STORE=%s", AnalyticsStore())
+		return nil
+	}
+
 	host := os.Getenv("CLICKHOUSE_HOST")
 	if host == "" {
 		host = "localhost:9000"
@@ -69,28 +73,8 @@ func InitClickHouse() driver.Conn {
 	return conn
 }
 
-const defaultRetentionDays = 365
-
-// clickLogRetentionDays bounds how long raw click rows are kept. The table is
-// append-only and unbounded otherwise, and nothing in the product reads rows
-// older than the analytics window.
-func clickLogRetentionDays() int {
-	raw := os.Getenv("CLICK_LOG_RETENTION_DAYS")
-	if raw == "" {
-		return defaultRetentionDays
-	}
-
-	days, err := strconv.Atoi(raw)
-	if err != nil || days <= 0 {
-		log.Printf("Warning: invalid CLICK_LOG_RETENTION_DAYS=%q, using default %d", raw, defaultRetentionDays)
-		return defaultRetentionDays
-	}
-
-	return days
-}
-
 func ensureClickLogSchema(ctx context.Context, conn driver.Conn) error {
-	retention := clickLogRetentionDays()
+	retention := ClickLogRetentionDays()
 
 	// Partitioning by month keeps the per-link DELETE mutations issued when a
 	// link is removed from rewriting the whole table, and lets TTL drop whole

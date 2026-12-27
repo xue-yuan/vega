@@ -376,7 +376,7 @@ func executeRedirect(c fiber.Ctx, link models.ShortLink) error {
 	target := determineRedirectTarget(c, link)
 
 	if !automated {
-		logClickAsync(c, link.ID, target)
+		logClick(c, link.ID, target)
 	}
 
 	if hasOGTags(link) {
@@ -475,7 +475,7 @@ func resolveCountry(c fiber.Ctx) string {
 		}
 	}
 	if country == "" {
-		country = c.Get("CF-IPCountry")
+		country = c.Get(countryHeader())
 	}
 
 	country = strings.ToUpper(strings.TrimSpace(country))
@@ -511,6 +511,20 @@ func geoOverrideEnabled() bool {
 	return strings.EqualFold(strings.TrimSpace(os.Getenv("ALLOW_GEO_OVERRIDE")), "true")
 }
 
+const defaultCountryHeader = "CF-IPCountry"
+
+// countryHeader names the request header the edge in front of this server uses
+// to report the visitor's country. Cloudflare sends CF-IPCountry; other hosts
+// use their own (Vercel: X-Vercel-IP-Country), so it is configuration rather
+// than code. Only trust a header your edge overwrites on every request — a
+// header it merely passes through is client-controlled.
+func countryHeader() string {
+	if header := strings.TrimSpace(os.Getenv("COUNTRY_HEADER")); header != "" {
+		return header
+	}
+	return defaultCountryHeader
+}
+
 func getDeviceType(ua string) string {
 	ua = strings.ToLower(ua)
 	if strings.Contains(ua, "iphone") || strings.Contains(ua, "ipad") || strings.Contains(ua, "ipod") {
@@ -536,7 +550,7 @@ func renderNotFoundHTML(c fiber.Ctx) error {
 	return renderNotice(c, notFoundPage)
 }
 
-func logClickAsync(c fiber.Ctx, linkID int, target redirectTarget) {
+func logClick(c fiber.Ctx, linkID int, target redirectTarget) {
 	browser, osName := utils.ParseUserAgent(c.Get("User-Agent"))
 
 	referrer := c.Get("Referer")
