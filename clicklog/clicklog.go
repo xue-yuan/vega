@@ -9,7 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"vega-backend/config"
+	"vega/config"
 )
 
 type Event struct {
@@ -18,6 +18,13 @@ type Event struct {
 	Browser   string
 	OS        string
 	Referrer  string
+
+	// Which destination was actually served and why. Without these an A/B test
+	// records that a link was clicked but never which variant won.
+	Destination string
+	Rule        string
+	Device      string
+	Country     string
 }
 
 var (
@@ -222,7 +229,7 @@ func flush(events []Event) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	batch, err := config.CH.PrepareBatch(ctx, "INSERT INTO click_logs (link_id, clicked_at, browser, os, referrer)")
+	batch, err := config.CH.PrepareBatch(ctx, "INSERT INTO click_logs (link_id, clicked_at, browser, os, referrer, destination, rule, device, country)")
 	if err != nil {
 		failed.Add(uint64(len(events)))
 		log.Printf("Failed to prepare ClickHouse batch of %d clicks: %v", len(events), err)
@@ -230,7 +237,7 @@ func flush(events []Event) {
 	}
 
 	for _, e := range events {
-		if err := batch.Append(e.LinkID, e.ClickedAt, e.Browser, e.OS, e.Referrer); err != nil {
+		if err := batch.Append(e.LinkID, e.ClickedAt, e.Browser, e.OS, e.Referrer, e.Destination, e.Rule, e.Device, e.Country); err != nil {
 			failed.Add(1)
 			log.Printf("Failed to append click to batch: %v", err)
 		}

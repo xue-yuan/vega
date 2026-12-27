@@ -15,11 +15,11 @@ import (
 	"github.com/gofiber/fiber/v3/middleware/static"
 	"github.com/joho/godotenv"
 
-	"vega-backend/clicklog"
-	"vega-backend/config"
-	"vega-backend/controllers"
-	"vega-backend/middlewares"
-	"vega-backend/utils"
+	"vega/clicklog"
+	"vega/config"
+	"vega/controllers"
+	"vega/middlewares"
+	"vega/utils"
 )
 
 const shutdownTimeout = 15 * time.Second
@@ -115,7 +115,7 @@ func buildApp() *fiber.App {
 		AllowCredentials: true,
 	}))
 
-	app.Get("/uploads/*", static.New("./uploads"))
+	app.Get("/uploads/*", static.New(controllers.UploadsDir()))
 
 	app.Get("/r/:hash", controllers.RedirectNonMember)
 	app.Get("/:route_id/:hash", controllers.RedirectMember)
@@ -138,10 +138,38 @@ func buildApp() *fiber.App {
 	api.Put("/auth/profile", controllers.UpdateRouteID)
 
 	api.Get("/links", controllers.GetUserShortLinks)
+	// Registered before /links/:id so "import" and "bulk-delete" are not read as
+	// link IDs by the parameterised routes below.
+	api.Post("/links/import", controllers.ImportLinks)
+	api.Post("/links/bulk-delete", controllers.BulkDeleteLinks)
 	api.Put("/links/:id", controllers.UpdateShortLink)
 	api.Delete("/links/:id", controllers.DeleteShortLink)
 
+	api.Get("/tags", controllers.ListTags)
+	api.Post("/tags", controllers.CreateTag)
+	api.Put("/tags/:id", controllers.UpdateTag)
+	api.Delete("/tags/:id", controllers.DeleteTag)
+
+	api.Get("/folders", controllers.ListFolders)
+	api.Post("/folders", controllers.CreateFolder)
+	api.Put("/folders/:id", controllers.UpdateFolder)
+	api.Delete("/folders/:id", controllers.DeleteFolder)
+
+	api.Get("/domains", controllers.ListDomains)
+	api.Post("/domains", controllers.CreateDomain)
+	api.Post("/domains/:id/verify", controllers.VerifyDomain)
+	api.Delete("/domains/:id", controllers.DeleteDomain)
+
+	api.Get("/account/export", controllers.ExportAccountData)
+	api.Delete("/account", controllers.DeleteAccount)
+
 	api.Get("/analytics/:id", controllers.GetLinkAnalytics)
+	api.Get("/analytics/:id/export", controllers.ExportLinkAnalytics)
+
+	// Last in the tree on purpose. A custom domain serves links from the root
+	// (https://go.acme.com/spring), so this route is a single-segment catch-all
+	// and would shadow anything registered after it.
+	app.Get("/:hash", controllers.RedirectCustomDomain)
 
 	return app
 }

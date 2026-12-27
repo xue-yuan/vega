@@ -1,0 +1,25 @@
+{{- /*
+  The page a visitor lands on when a link cannot be followed: not found, expired,
+  or already burned. Rendered by the redirect server itself, so it carries its
+  own CSS inline and makes no external requests.
+*/ -}}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>{{.Title}} - Vega</title>
+  <meta name="robots" content="noindex">
+  <style>{{.CSS}}</style>
+</head>
+<body>
+  <main class="stack">
+    {{if .Code}}<p class="code">{{.Code}}</p>{{end}}
+    <div class="card">
+      <div class="icon icon-{{.Tone}}">{{.Icon}}</div>
+      <h1>{{.Heading}}</h1>
+      <p>{{.Message}}</p>
+    </div>
+  </main>
+</body>
+</html>

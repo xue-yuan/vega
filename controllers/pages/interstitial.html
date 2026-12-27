@@ -1,0 +1,35 @@
+{{- /*
+  Served instead of a 302 when a link carries Open Graph metadata, so social
+  crawlers can read the card while humans are forwarded on immediately. The
+  meta refresh covers clients that do not run scripts.
+
+  Every interpolation below is contextually escaped by html/template: .Target
+  is URL-filtered in href, HTML-escaped in the meta content, and emitted as a
+  JavaScript string literal inside the script block.
+*/ -}}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>{{.Title}}</title>
+
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="{{.RequestURL}}">
+  <meta property="og:title" content="{{.Title}}">
+  <meta property="og:description" content="{{.Description}}">
+  <meta property="og:image" content="{{.Image}}">
+  <meta property="og:site_name" content="Vega">
+
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:url" content="{{.RequestURL}}">
+  <meta name="twitter:title" content="{{.Title}}">
+  <meta name="twitter:description" content="{{.Description}}">
+  <meta name="twitter:image" content="{{.Image}}">
+
+  <meta http-equiv="refresh" content="0;url={{.Target}}">
+  <script>window.location.replace({{.Target}});</script>
+</head>
+<body>
+  <p>Redirecting to <a href="{{.Target}}">{{.Target}}</a>...</p>
+</body>
+</html>

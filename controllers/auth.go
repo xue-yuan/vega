@@ -8,9 +8,9 @@ import (
 	"regexp"
 	"strings"
 
-	"vega-backend/config"
-	"vega-backend/models"
-	"vega-backend/utils"
+	"vega/config"
+	"vega/models"
+	"vega/utils"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/jackc/pgx/v5"
@@ -112,7 +112,13 @@ func GetCurrentUser(c fiber.Ctx) error {
 	).Scan(&user.ID, &user.Email, &user.Name, &routeID, &user.CreatedAt)
 
 	if err != nil {
-		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "User not found"})
+		// Only a genuinely missing row is a 404. Reporting a database outage as
+		// "User not found" makes the SPA look like the account was deleted.
+		if errors.Is(err, pgx.ErrNoRows) {
+			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "User not found"})
+		}
+		log.Printf("Failed to load current user %s: %v", userID, err)
+		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Database error"})
 	}
 
 	user.RouteID = routeID
@@ -189,11 +195,16 @@ func UpdateRouteID(c fiber.Ctx) error {
 
 	var user models.User
 	var routeID *string
-	_ = config.DB.QueryRow(
+	if err := config.DB.QueryRow(
 		context.Background(),
 		"SELECT id, email, name, route_id, created_at FROM users WHERE id = $1",
 		userID,
-	).Scan(&user.ID, &user.Email, &user.Name, &routeID, &user.CreatedAt)
+	).Scan(&user.ID, &user.Email, &user.Name, &routeID, &user.CreatedAt); err != nil {
+		// The write already succeeded, so report that rather than a failure the
+		// caller would retry.
+		log.Printf("Route ID updated but the user could not be reloaded: %v", err)
+		return c.JSON(models.User{ID: userID, RouteID: &cleanRouteID})
+	}
 
 	user.RouteID = routeID
 	return c.JSON(user)

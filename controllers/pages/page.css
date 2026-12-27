@@ -1,0 +1,103 @@
+/* Styles for the standalone pages the redirect server serves directly. Hand
+   written and embedded in the binary: these render on the hot redirect path, so
+   they must not depend on a CDN, a network round-trip, or a build step. */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1.5rem;
+  background: #09090b;
+  color: #f4f4f5;
+  font-family:
+    ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue",
+    "Noto Sans TC", Arial, sans-serif;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+.stack {
+  width: 100%;
+  max-width: 28rem;
+  text-align: center;
+}
+
+.code {
+  margin: 0 0 1.5rem;
+  font-size: clamp(4rem, 18vw, 6rem);
+  font-weight: 900;
+  line-height: 1;
+  color: #27272a;
+  user-select: none;
+}
+
+.card {
+  border: 1px solid rgb(39 39 42 / 0.8);
+  background: rgb(24 24 27 / 0.4);
+  padding: 2rem;
+  border-radius: 1.5rem;
+  box-shadow: 0 25px 50px -12px rgb(0 0 0 / 0.5);
+}
+
+.icon {
+  width: fit-content;
+  margin: 0 auto 1rem;
+  padding: 1rem;
+  border-radius: 9999px;
+  border: 1px solid currentColor;
+  display: flex;
+}
+
+.icon svg {
+  width: 2rem;
+  height: 2rem;
+  display: block;
+}
+
+.icon-danger {
+  color: #fb7185;
+  background: rgb(76 5 25 / 0.2);
+}
+
+.icon-warning {
+  color: #f59e0b;
+  background: rgb(69 26 3 / 0.2);
+}
+
+h1 {
+  margin: 0 0 0.5rem;
+  font-size: 1.5rem;
+  font-weight: 700;
+  letter-spacing: -0.025em;
+}
+
+p {
+  margin: 0;
+  font-size: 0.875rem;
+  color: #a1a1aa;
+}
+
+a {
+  color: #34d399;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .card {
+    animation: rise 0.25s ease-out;
+  }
+}
+
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(0.5rem);
+  }
+}

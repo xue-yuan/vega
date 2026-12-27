@@ -24,6 +24,36 @@ type GeoRule struct {
 	URL         string `json:"url"`
 }
 
+// CustomDomain is a hostname a user has attached to their account. It only
+// resolves once VerifiedAt is set, which happens after the DNS TXT challenge
+// below is found on VerificationHost.
+type CustomDomain struct {
+	ID                int        `json:"id"`
+	Domain            string     `json:"domain"`
+	VerificationToken string     `json:"verification_token"`
+	VerificationHost  string     `json:"verification_host"`
+	VerifiedAt        *time.Time `json:"verified_at,omitempty"`
+	LinkCount         int        `json:"link_count"`
+	CreatedAt         time.Time  `json:"created_at"`
+}
+
+// Tag is a cross-cutting label; a link can carry several.
+type Tag struct {
+	ID        int       `json:"id"`
+	Name      string    `json:"name"`
+	Color     string    `json:"color"`
+	LinkCount int       `json:"link_count"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// Folder is exclusive: a link is in at most one.
+type Folder struct {
+	ID        int       `json:"id"`
+	Name      string    `json:"name"`
+	LinkCount int       `json:"link_count"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
 type ShortLink struct {
 	ID             int             `json:"id"`
 	OriginalURL    string          `json:"original_url"`
@@ -45,7 +75,17 @@ type ShortLink struct {
 	DesktopURL     *string         `json:"desktop_url,omitempty"`
 	IsGeoTargeted  bool            `json:"is_geo_targeted"`
 	GeoRules       []GeoRule       `json:"geo_rules,omitempty"`
-	CreatedAt      time.Time       `json:"created_at"`
+
+	// DomainID picks the host this link is served from; nil means the shared
+	// /@route/hash namespace. Domain carries the hostname itself so the client
+	// can render the full URL without a second lookup.
+	DomainID *int    `json:"domain_id,omitempty"`
+	Domain   *string `json:"domain,omitempty"`
+
+	FolderID *int  `json:"folder_id,omitempty"`
+	Tags     []Tag `json:"tags,omitempty"`
+
+	CreatedAt time.Time `json:"created_at"`
 }
 
 type ClickLog struct {
@@ -83,9 +123,14 @@ type CreateLinkRequest struct {
 	DesktopURL     *string         `json:"desktop_url,omitempty"`
 	IsGeoTargeted  bool            `json:"is_geo_targeted"`
 	GeoRules       []GeoRule       `json:"geo_rules,omitempty"`
+	DomainID       *int            `json:"domain_id,omitempty"`
+	FolderID       *int            `json:"folder_id,omitempty"`
+	TagIDs         []int           `json:"tag_ids,omitempty"`
 }
 
 type UpdateLinkRequest struct {
+	OriginalURL     *string         `json:"original_url,omitempty"`   // Repoint the link without reissuing it
+	IsActive        *bool           `json:"is_active,omitempty"`      // Pause or resume (also un-burns a one-time link)
 	Password        *string         `json:"password,omitempty"`       // If provided, updates password
 	ClearPassword   bool            `json:"clear_password,omitempty"` // If true, removes password
 	OGTitle         *string         `json:"og_title,omitempty"`
@@ -102,6 +147,12 @@ type UpdateLinkRequest struct {
 	DesktopURL      *string         `json:"desktop_url,omitempty"`      // Update Desktop destination
 	IsGeoTargeted   *bool           `json:"is_geo_targeted,omitempty"`  // Toggle Geo-targeting
 	GeoRules        []GeoRule       `json:"geo_rules,omitempty"`        // Update Geo rules
+
+	DomainID    *int  `json:"domain_id,omitempty"`    // Move the link onto a custom domain
+	ClearDomain bool  `json:"clear_domain,omitempty"` // Move it back to the /@route namespace
+	FolderID    *int  `json:"folder_id,omitempty"`    // File the link
+	ClearFolder bool  `json:"clear_folder,omitempty"` // Unfile it
+	TagIDs      []int `json:"tag_ids,omitempty"`      // Replaces the whole set; nil leaves tags alone
 }
 
 type VerifyPasswordRequest struct {
@@ -123,11 +174,67 @@ type DistributionData struct {
 }
 
 type LinkAnalyticsResponse struct {
-	TotalClicks int                `json:"total_clicks"`
-	ClicksTrend []ClickTrendData   `json:"clicks_trend"`
-	Referrers   []DistributionData `json:"referrers"`
-	Browsers    []DistributionData `json:"browsers"`
-	OSs         []DistributionData `json:"oss"`
+	// TotalClicks is lifetime; every other figure is scoped to WindowDays.
+	TotalClicks  int                `json:"total_clicks"`
+	WindowClicks int                `json:"window_clicks"`
+	WindowDays   int                `json:"window_days"`
+	ClicksTrend  []ClickTrendData   `json:"clicks_trend"`
+	Referrers    []DistributionData `json:"referrers"`
+	Browsers     []DistributionData `json:"browsers"`
+	OSs          []DistributionData `json:"oss"`
+	Countries    []DistributionData `json:"countries"`
+	Devices      []DistributionData `json:"devices"`
+	Destinations []DistributionData `json:"destinations"`
+}
+
+type TagRequest struct {
+	Name  string `json:"name" validate:"required"`
+	Color string `json:"color,omitempty"`
+}
+
+type FolderRequest struct {
+	Name string `json:"name" validate:"required"`
+}
+
+type CreateDomainRequest struct {
+	Domain string `json:"domain" validate:"required"`
+}
+
+type BulkDeleteRequest struct {
+	IDs []int `json:"ids" validate:"required"`
+}
+
+// ImportRowError reports one CSV row that could not be turned into a link.
+// Row is 1-based and counts the header, matching what a spreadsheet shows.
+type ImportRowError struct {
+	Row     int    `json:"row"`
+	URL     string `json:"url,omitempty"`
+	Message string `json:"message"`
+}
+
+type ImportLinksResponse struct {
+	Created int              `json:"created"`
+	Skipped int              `json:"skipped"`
+	Links   []ShortLink      `json:"links"`
+	Errors  []ImportRowError `json:"errors"`
+}
+
+// AccountExport is the GDPR portability bundle: everything the account owns,
+// in one JSON document.
+type AccountExport struct {
+	ExportedAt time.Time      `json:"exported_at"`
+	User       User           `json:"user"`
+	Links      []ShortLink    `json:"links"`
+	Tags       []Tag          `json:"tags"`
+	Folders    []Folder       `json:"folders"`
+	Domains    []CustomDomain `json:"custom_domains"`
+	Uploads    []UploadRecord `json:"uploads"`
+}
+
+type UploadRecord struct {
+	Filename  string    `json:"filename"`
+	SizeBytes int64     `json:"size_bytes"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
 type PaginatedLinksResponse struct {

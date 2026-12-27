@@ -7,7 +7,7 @@ import (
 	"log"
 	"time"
 
-	"vega-backend/config"
+	"vega/config"
 )
 
 var ErrRevocationUnavailable = errors.New("token revocation requires Redis")

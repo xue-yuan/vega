@@ -12,20 +12,30 @@ import (
 	"strings"
 	"time"
 
-	"vega-backend/config"
+	"vega/config"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/jackc/pgx/v5"
 )
 
 const (
-	uploadsDir      = "./uploads"
-	maxUploadBytes  = 5 * 1024 * 1024
-	defaultQuota    = 50 * 1024 * 1024
-	orphanGrace     = 24 * time.Hour
-	janitorInterval = 6 * time.Hour
+	defaultUploadsDir = "./uploads"
+	maxUploadBytes    = 5 * 1024 * 1024
+	defaultQuota      = 50 * 1024 * 1024
+	orphanGrace       = 24 * time.Hour
+	janitorInterval   = 6 * time.Hour
 )
 
+// UploadsDir is where OG images are written and served from. It is local disk,
+// so a multi-instance or ephemeral deployment must point UPLOADS_DIR at shared
+// storage — otherwise an image uploaded on one instance 404s on every other,
+// and a container rebuild loses them all.
+func UploadsDir() string {
+	if dir := strings.TrimSpace(os.Getenv("UPLOADS_DIR")); dir != "" {
+		return dir
+	}
+	return defaultUploadsDir
+}
 
 var allowedUploadExts = map[string]bool{
 	".png": true, ".jpg": true, ".jpeg": true, ".gif": true, ".webp": true,
@@ -79,7 +89,7 @@ func UploadImage(c fiber.Ctx) error {
 		})
 	}
 
-	if err := os.MkdirAll(uploadsDir, 0o755); err != nil {
+	if err := os.MkdirAll(UploadsDir(), 0o755); err != nil {
 		log.Printf("Failed to create uploads directory: %v", err)
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to prepare upload destination"})
 	}
@@ -91,7 +101,7 @@ func UploadImage(c fiber.Ctx) error {
 	}
 
 	newFilename := hex.EncodeToString(randomBytes) + ext
-	destPath := filepath.Join(uploadsDir, newFilename)
+	destPath := filepath.Join(UploadsDir(), newFilename)
 	if err := c.SaveFile(file, destPath); err != nil {
 		log.Printf("Failed to save uploaded file: %v", err)
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to save file"})
@@ -179,7 +189,7 @@ func sweepTrackedOrphans(ctx context.Context) int {
 }
 
 func sweepUntrackedFiles(ctx context.Context) int {
-	entries, err := os.ReadDir(uploadsDir)
+	entries, err := os.ReadDir(UploadsDir())
 	if err != nil {
 		if !os.IsNotExist(err) {
 			log.Printf("Warning: Failed to read uploads directory: %v", err)
@@ -252,7 +262,7 @@ func collectStrings(rows pgx.Rows) ([]string, error) {
 }
 
 func removeUploadFile(filename string) bool {
-	path := filepath.Join(uploadsDir, filepath.Base(filename))
+	path := filepath.Join(UploadsDir(), filepath.Base(filename))
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 		log.Printf("Warning: Failed to delete orphaned upload %s: %v", filename, err)
 		return false

@@ -6,7 +6,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"vega-backend/models"
+	"vega/models"
 
 	"github.com/gofiber/fiber/v3"
 )
@@ -64,19 +64,19 @@ func TestDetermineRedirectTarget(t *testing.T) {
 	}
 
 	app.Get("/test-normal", func(c fiber.Ctx) error {
-		return c.SendString(determineRedirectTarget(c, linkNormal))
+		return c.SendString(determineRedirectTarget(c, linkNormal).URL)
 	})
 
 	app.Get("/test-device", func(c fiber.Ctx) error {
-		return c.SendString(determineRedirectTarget(c, linkDevice))
+		return c.SendString(determineRedirectTarget(c, linkDevice).URL)
 	})
 
 	app.Get("/test-geo", func(c fiber.Ctx) error {
-		return c.SendString(determineRedirectTarget(c, linkGeo))
+		return c.SendString(determineRedirectTarget(c, linkGeo).URL)
 	})
 
 	app.Get("/test-ab", func(c fiber.Ctx) error {
-		return c.SendString(determineRedirectTarget(c, linkAB))
+		return c.SendString(determineRedirectTarget(c, linkAB).URL)
 	})
 
 	t.Run("Normal Redirection", func(t *testing.T) {

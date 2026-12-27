@@ -4,8 +4,8 @@ import (
 	"context"
 	"strings"
 
-	"vega-backend/session"
-	"vega-backend/utils"
+	"vega/session"
+	"vega/utils"
 
 	"github.com/gofiber/fiber/v3"
 )

@@ -10,7 +10,6 @@ import (
 	"github.com/gofiber/fiber/v3/middleware/limiter"
 )
 
-
 func envInt(key string, fallback int) int {
 	raw := os.Getenv(key)
 	if raw == "" {
@@ -36,6 +35,7 @@ func GlobalRateLimit() fiber.Handler {
 	return limiter.New(limiter.Config{
 		Max:          envInt("RATE_LIMIT_GLOBAL_MAX", 600),
 		Expiration:   1 * time.Minute,
+		Storage:      limiterStorage("global"),
 		LimitReached: tooManyRequests("Too many requests, please slow down"),
 	})
 }
@@ -44,6 +44,7 @@ func VerifyPasswordRateLimit() fiber.Handler {
 	return limiter.New(limiter.Config{
 		Max:        envInt("RATE_LIMIT_VERIFY_PASSWORD_MAX", 15),
 		Expiration: 15 * time.Minute,
+		Storage:    limiterStorage("pwd-link"),
 		KeyGenerator: func(c fiber.Ctx) string {
 			return "pwd:link:" + c.IP() + ":" + c.Params("id")
 		},
@@ -55,6 +56,7 @@ func VerifyPasswordIPRateLimit() fiber.Handler {
 	return limiter.New(limiter.Config{
 		Max:        envInt("RATE_LIMIT_VERIFY_PASSWORD_IP_MAX", 60),
 		Expiration: 15 * time.Minute,
+		Storage:    limiterStorage("pwd-ip"),
 		KeyGenerator: func(c fiber.Ctx) string {
 			return "pwd:ip:" + c.IP()
 		},
@@ -69,6 +71,7 @@ func CreateLinkRateLimit() fiber.Handler {
 	return limiter.New(limiter.Config{
 		Max:        anonMax,
 		Expiration: 1 * time.Hour,
+		Storage:    limiterStorage("create-link"),
 		MaxFunc: func(c fiber.Ctx) int {
 			if _, ok := c.Locals("user_id").(string); ok {
 				return userMax

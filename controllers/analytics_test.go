@@ -9,7 +9,7 @@ import (
 func TestTrendWindowUsesUTCDates(t *testing.T) {
 	taipei := time.FixedZone("CST", 8*60*60)
 
-	start, dates := trendWindow(time.Date(2026, 8, 15, 7, 30, 0, 0, taipei))
+	start, dates := trendWindow(time.Date(2026, 8, 15, 7, 30, 0, 0, taipei), 7)
 
 	if got := start.Format(time.RFC3339); got != "2026-08-08T00:00:00Z" {
 		t.Errorf("Expected window to start at 2026-08-08T00:00:00Z, got %s", got)
@@ -43,7 +43,7 @@ func TestTrendWindowEndsOnCurrentUTCDate(t *testing.T) {
 
 	for name, zone := range zones {
 		now := time.Now().In(zone)
-		start, dates := trendWindow(now)
+		start, dates := trendWindow(now, 7)
 
 		if got, want := dates[len(dates)-1], now.UTC().Format("2006-01-02"); got != want {
 			t.Errorf("%s: last date is %s, expected today's UTC date %s", name, got, want)
@@ -83,6 +83,11 @@ func TestCollectLinkStatsDemultiplexesDimensions(t *testing.T) {
 		{"referrer", "news.ycombinator.com", uint64(11)},
 		{"trend", "2026-08-13", uint64(2)},
 		{"browser", "Firefox", uint64(7)},
+		{"window", "", uint64(18)},
+		{"country", "TW", uint64(5)},
+		{"device", "ios", uint64(8)},
+		{"destination", "https://a.example", uint64(1)},
+		{"destination", "https://b.example", uint64(12)},
 		{"unknown-dimension", "ignored", uint64(99)},
 	}}
 
@@ -107,6 +112,35 @@ func TestCollectLinkStatsDemultiplexesDimensions(t *testing.T) {
 	if len(stats.browsers) != 2 || stats.browsers[0].Name != "Firefox" {
 		t.Errorf("Expected browsers sorted by value desc, got %v", stats.browsers)
 	}
+
+	if stats.windowClicks != 18 {
+		t.Errorf("Expected 18 window clicks, got %d", stats.windowClicks)
+	}
+	if len(stats.countries) != 1 || stats.countries[0].Name != "TW" {
+		t.Errorf("Unexpected country distribution: %v", stats.countries)
+	}
+	if len(stats.devices) != 1 || stats.devices[0].Name != "ios" {
+		t.Errorf("Unexpected device distribution: %v", stats.devices)
+	}
+	if len(stats.destinations) != 2 || stats.destinations[0].Name != "https://b.example" {
+		t.Errorf("Expected destinations sorted by value desc, got %v", stats.destinations)
+	}
+}
+
+func TestTrendWindowHonoursLongerRanges(t *testing.T) {
+	for _, days := range []int{7, 30, 90} {
+		start, dates := trendWindow(time.Date(2026, 8, 15, 7, 30, 0, 0, time.UTC), days)
+
+		if len(dates) != days {
+			t.Errorf("%d-day window produced %d dates", days, len(dates))
+		}
+		if got, want := dates[0], start.Format("2006-01-02"); got != want {
+			t.Errorf("%d-day window: first date %s does not match start %s", days, got, want)
+		}
+		if got, want := dates[len(dates)-1], "2026-08-15"; got != want {
+			t.Errorf("%d-day window: last date is %s, expected %s", days, got, want)
+		}
+	}
 }
 
 func TestCollectLinkStatsReturnsEmptySlicesNotNil(t *testing.T) {
@@ -115,7 +149,8 @@ func TestCollectLinkStatsReturnsEmptySlicesNotNil(t *testing.T) {
 		t.Fatalf("collectLinkStats returned an error: %v", err)
 	}
 
-	if stats.referrers == nil || stats.browsers == nil || stats.oss == nil {
+	if stats.referrers == nil || stats.browsers == nil || stats.oss == nil ||
+		stats.countries == nil || stats.devices == nil || stats.destinations == nil {
 		t.Error("Expected empty slices rather than nil")
 	}
 	if stats.totalClicks != 0 {

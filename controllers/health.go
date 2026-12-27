@@ -4,7 +4,7 @@ import (
 	"context"
 	"time"
 
-	"vega-backend/config"
+	"vega/config"
 
 	"github.com/gofiber/fiber/v3"
 )

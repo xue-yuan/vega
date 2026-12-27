@@ -13,10 +13,10 @@ import (
 	"strings"
 	"time"
 
-	"vega-backend/clicklog"
-	"vega-backend/config"
-	"vega-backend/models"
-	"vega-backend/utils"
+	"vega/clicklog"
+	"vega/config"
+	"vega/models"
+	"vega/utils"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/jackc/pgx/v5"
@@ -26,12 +26,12 @@ import (
 
 var redirectSfGroup singleflight.Group
 
-const shortLinkColumns = `id, original_url, hash, user_id, password_hash, og_title, og_description, og_image, expires_at, is_one_time, is_active, fallback_url, is_ab_test, ios_url, android_url, desktop_url, is_geo_targeted, created_at`
+const shortLinkColumns = `id, original_url, hash, user_id, password_hash, og_title, og_description, og_image, expires_at, is_one_time, is_active, fallback_url, is_ab_test, ios_url, android_url, desktop_url, is_geo_targeted, domain_id, folder_id, created_at`
 
 func scanShortLink(row pgx.Row, l *models.ShortLink, passwordHash **string) error {
 	return row.Scan(&l.ID, &l.OriginalURL, &l.Hash, &l.UserID, passwordHash, &l.OGTitle, &l.OGDescription,
 		&l.OGImage, &l.ExpiresAt, &l.IsOneTime, &l.IsActive, &l.FallbackURL, &l.IsABTest, &l.IOSURL,
-		&l.AndroidURL, &l.DesktopURL, &l.IsGeoTargeted, &l.CreatedAt)
+		&l.AndroidURL, &l.DesktopURL, &l.IsGeoTargeted, &l.DomainID, &l.FolderID, &l.CreatedAt)
 }
 
 func loadLinkRelations(ctx context.Context, l *models.ShortLink) {
@@ -184,13 +184,67 @@ func RedirectMember(c fiber.Ctx) error {
 			`SELECT l.`+strings.ReplaceAll(shortLinkColumns, ", ", ", l.")+`
 			 FROM short_links l
 			 JOIN users u ON u.id = l.user_id
-			 WHERE u.route_id = $1 AND l.hash = $2`,
+			 WHERE u.route_id = $1 AND l.hash = $2 AND l.domain_id IS NULL`,
 			cleanRouteID, hash,
 		), &l, &passwordHash)
 
 		if err != nil {
 			return l, nil, err
 		}
+
+		loadLinkRelations(context.Background(), &l)
+
+		return l, passwordHash, nil
+	})
+
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return renderNotFoundHTML(c)
+		}
+		return c.Status(fiber.StatusInternalServerError).SendString("Database error")
+	}
+
+	return executeRedirect(c, link)
+}
+
+// RedirectCustomDomain serves the single-segment shape a custom domain uses:
+// https://go.acme.com/spring. It is registered last in the tree, so it only
+// ever sees a path no other route claimed.
+//
+// Only a verified domain resolves. An unverified row is a claim, not proof of
+// ownership, and serving it would let anyone answer for a hostname they merely
+// typed into the form.
+func RedirectCustomDomain(c fiber.Ctx) error {
+	host := normalizeDomain(c.Hostname())
+	hash := c.Params("hash")
+	if host == "" || hash == "" {
+		return c.Next()
+	}
+	if decoded, err := url.PathUnescape(hash); err == nil {
+		hash = decoded
+	}
+
+	cacheKey := domainLinkCacheKey(host, hash)
+
+	link, err := getShortLinkWithCache(context.Background(), cacheKey, func() (models.ShortLink, *string, error) {
+		var l models.ShortLink
+		var passwordHash *string
+		err := scanShortLink(config.DB.QueryRow(
+			context.Background(),
+			`SELECT l.`+strings.ReplaceAll(shortLinkColumns, ", ", ", l.")+`
+			 FROM short_links l
+			 JOIN custom_domains d ON d.id = l.domain_id
+			 WHERE lower(d.domain) = $1 AND d.verified_at IS NOT NULL AND l.hash = $2`,
+			host, hash,
+		), &l, &passwordHash)
+
+		if err != nil {
+			return l, nil, err
+		}
+
+		// Carried on the link so a write during the request (a one-time burn)
+		// invalidates the key the link is actually served from.
+		l.Domain = &host
 
 		loadLinkRelations(context.Background(), &l)
 
@@ -242,14 +296,25 @@ func VerifyPassword(c fiber.Ctx) error {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to issue access token"})
 	}
 
+	// The cookie is set by the API and read by the redirect server, which is a
+	// cross-site context, so it needs SameSite=None — and browsers only accept
+	// that with Secure. Over plain http (local development) a Secure cookie is
+	// dropped outright, taking the whole password flow with it, so mirror the
+	// deployment's scheme instead of hardcoding it.
+	secure := crossSiteCookiesRequireSecure()
+	sameSite := "None"
+	if !secure {
+		sameSite = "Lax"
+	}
+
 	c.Cookie(&fiber.Cookie{
 		Name:     utils.PasswordAuthCookieName(linkID),
 		Value:    token,
 		Path:     "/",
 		Expires:  time.Now().Add(utils.PasswordAuthTTL),
 		HTTPOnly: true,
-		Secure:   true,
-		SameSite: "None",
+		Secure:   secure,
+		SameSite: sameSite,
 	})
 
 	return c.JSON(fiber.Map{"message": "Verification successful"})
@@ -269,27 +334,7 @@ func executeRedirect(c fiber.Ctx, link models.ShortLink) error {
 		if link.FallbackURL != nil && *link.FallbackURL != "" {
 			return c.Redirect().Status(fiber.StatusFound).To(*link.FallbackURL)
 		}
-		c.Set("Content-Type", "text/html; charset=utf-8")
-		return c.Status(fiber.StatusGone).SendString(`<!DOCTYPE html>
-<html>
-<head>
-  <meta charset="utf-8">
-  <title>Link Expired - Vega</title>
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <script src="https://cdn.tailwindcss.com"></script>
-</head>
-<body class="bg-zinc-950 text-zinc-100 min-h-screen flex items-center justify-center p-6 font-sans">
-  <div class="max-w-md w-full text-center space-y-4 border border-zinc-800/80 bg-zinc-900/40 backdrop-blur-xl p-8 rounded-3xl shadow-2xl">
-    <div class="mx-auto text-rose-400 bg-rose-950/20 w-fit p-4 rounded-full border border-rose-500/20">
-      <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor" class="w-8 h-8">
-        <path stroke-linecap="round" stroke-linejoin="round" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
-      </svg>
-    </div>
-    <h1 class="text-2xl font-bold tracking-tight">This Link Has Expired</h1>
-    <p class="text-zinc-400 text-sm">The creator set an expiration limit on this URL, and it is no longer available.</p>
-  </div>
-</body>
-</html>`)
+		return renderNotice(c, expiredPage)
 	}
 
 	if link.HasPassword {
@@ -305,7 +350,11 @@ func executeRedirect(c fiber.Ctx, link models.ShortLink) error {
 		}
 	}
 
-	if link.IsOneTime {
+	// A crawler unfurling the link or a browser prefetching it has not consumed
+	// the one-time use, so it must neither burn the link nor count as a click.
+	automated := isAutomatedVisit(c)
+
+	if link.IsOneTime && !automated {
 		burned := false
 		tag, err := config.DB.Exec(context.Background(), "UPDATE short_links SET is_active = false WHERE id = $1 AND is_active = true", link.ID)
 		if err != nil {
@@ -314,7 +363,7 @@ func executeRedirect(c fiber.Ctx, link models.ShortLink) error {
 			burned = tag.RowsAffected() == 1
 		}
 
-		invalidateLinkCacheByHash(context.Background(), link.UserID, link.Hash)
+		invalidateLinkCacheByHash(context.Background(), link.UserID, link.Domain, link.Hash)
 
 		if err == nil && !burned {
 			link.IsActive = false
@@ -322,70 +371,122 @@ func executeRedirect(c fiber.Ctx, link models.ShortLink) error {
 		}
 	}
 
-	logClickAsync(c, link.ID)
+	// Resolved before logging so the click record can carry the destination that
+	// was actually served — without it an A/B test has no way to report a winner.
+	target := determineRedirectTarget(c, link)
 
-	targetURL := determineRedirectTarget(c, link)
+	if !automated {
+		logClickAsync(c, link.ID, target)
+	}
 
 	if hasOGTags(link) {
-		return renderOGRedirectHTML(c, link, targetURL)
+		return renderOGRedirectHTML(c, link, target.URL)
 	}
 
-	return c.Redirect().Status(fiber.StatusFound).To(targetURL)
+	return c.Redirect().Status(fiber.StatusFound).To(target.URL)
 }
 
-func determineRedirectTarget(c fiber.Ctx, link models.ShortLink) string {
-	ua := c.Get("User-Agent")
-	device := getDeviceType(ua)
-	if device == "ios" && link.IOSURL != nil && *link.IOSURL != "" {
-		return *link.IOSURL
-	}
-	if device == "android" && link.AndroidURL != nil && *link.AndroidURL != "" {
-		return *link.AndroidURL
-	}
-	if device == "desktop" && link.DesktopURL != nil && *link.DesktopURL != "" {
-		return *link.DesktopURL
+// Why a particular destination was served. Recorded with every click so the
+// dashboard can separate "this variant won" from "this country was routed away".
+const (
+	ruleDefault = "default"
+	ruleDevice  = "device"
+	ruleGeo     = "geo"
+	ruleAB      = "ab"
+)
+
+// redirectTarget is the resolved destination together with the request
+// attributes that selected it. Carrying them out of the resolver means the
+// click log can attribute a visit to an A/B variant or a geo rule rather than
+// recording only that the link was clicked.
+type redirectTarget struct {
+	URL     string
+	Rule    string
+	Device  string
+	Country string
+}
+
+func determineRedirectTarget(c fiber.Ctx, link models.ShortLink) redirectTarget {
+	target := redirectTarget{
+		URL:     link.OriginalURL,
+		Rule:    ruleDefault,
+		Device:  getDeviceType(c.Get("User-Agent")),
+		Country: resolveCountry(c),
 	}
 
-	if link.IsGeoTargeted && len(link.GeoRules) > 0 {
-		country := ""
-		if geoOverrideEnabled() {
-			country = c.Query("country")
-			if country == "" {
-				country = c.Get("X-Mock-Country")
-			}
-		}
-		if country == "" {
-			country = c.Get("CF-IPCountry")
-		}
-		country = strings.ToUpper(strings.TrimSpace(country))
-		if country != "" {
-			for _, rule := range link.GeoRules {
-				if strings.ToUpper(rule.CountryCode) == country {
-					return rule.URL
-				}
+	switch {
+	case target.Device == "ios" && link.IOSURL != nil && *link.IOSURL != "":
+		target.URL, target.Rule = *link.IOSURL, ruleDevice
+		return target
+	case target.Device == "android" && link.AndroidURL != nil && *link.AndroidURL != "":
+		target.URL, target.Rule = *link.AndroidURL, ruleDevice
+		return target
+	case target.Device == "desktop" && link.DesktopURL != nil && *link.DesktopURL != "":
+		target.URL, target.Rule = *link.DesktopURL, ruleDevice
+		return target
+	}
+
+	if link.IsGeoTargeted && len(link.GeoRules) > 0 && target.Country != "" {
+		for _, rule := range link.GeoRules {
+			if strings.ToUpper(rule.CountryCode) == target.Country {
+				target.URL, target.Rule = rule.URL, ruleGeo
+				return target
 			}
 		}
 	}
 
 	if link.IsABTest && len(link.ABDestinations) > 0 {
-		totalWeight := 0
-		for _, dest := range link.ABDestinations {
-			totalWeight += dest.Weight
-		}
-		if totalWeight > 0 {
-			r := rand.Intn(totalWeight)
-			current := 0
-			for _, dest := range link.ABDestinations {
-				current += dest.Weight
-				if r < current {
-					return dest.URL
-				}
-			}
-		}
-		return link.ABDestinations[0].URL
+		target.URL, target.Rule = pickWeightedDestination(link.ABDestinations), ruleAB
+		return target
 	}
 
-	return link.OriginalURL
+	return target
+}
+
+func pickWeightedDestination(destinations []models.ABDestination) string {
+	totalWeight := 0
+	for _, dest := range destinations {
+		totalWeight += dest.Weight
+	}
+
+	if totalWeight > 0 {
+		r := rand.Intn(totalWeight)
+		current := 0
+		for _, dest := range destinations {
+			current += dest.Weight
+			if r < current {
+				return dest.URL
+			}
+		}
+	}
+
+	return destinations[0].URL
+}
+
+// resolveCountry returns an ISO 3166-1 alpha-2 code, or "" when the origin is
+// unknown. Client-supplied hints are only honoured when ALLOW_GEO_OVERRIDE is
+// on, so production can't be spoofed with a query string.
+func resolveCountry(c fiber.Ctx) string {
+	country := ""
+	if geoOverrideEnabled() {
+		country = c.Query("country")
+		if country == "" {
+			country = c.Get("X-Mock-Country")
+		}
+	}
+	if country == "" {
+		country = c.Get("CF-IPCountry")
+	}
+
+	country = strings.ToUpper(strings.TrimSpace(country))
+
+	// Cloudflare sends XX for anonymised clients and T1 for Tor exits; neither
+	// is a country and neither should match a geo rule.
+	if country == "XX" || country == "T1" {
+		return ""
+	}
+
+	return country
 }
 
 func renderBurnedResponse(c fiber.Ctx, link models.ShortLink) error {
@@ -393,27 +494,17 @@ func renderBurnedResponse(c fiber.Ctx, link models.ShortLink) error {
 		return c.Redirect().Status(fiber.StatusFound).To(*link.FallbackURL)
 	}
 
-	c.Set("Content-Type", "text/html; charset=utf-8")
-	return c.Status(fiber.StatusGone).SendString(`<!DOCTYPE html>
-<html>
-<head>
-  <meta charset="utf-8">
-  <title>Link Burned - Vega</title>
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <script src="https://cdn.tailwindcss.com"></script>
-</head>
-<body class="bg-zinc-950 text-zinc-100 min-h-screen flex items-center justify-center p-6 font-sans">
-  <div class="max-w-md w-full text-center space-y-4 border border-zinc-800/80 bg-zinc-900/40 backdrop-blur-xl p-8 rounded-3xl shadow-2xl">
-    <div class="mx-auto text-amber-500 bg-amber-950/20 w-fit p-4 rounded-full border border-amber-500/20">
-      <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor" class="w-8 h-8">
-        <path stroke-linecap="round" stroke-linejoin="round" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
-      </svg>
-    </div>
-    <h1 class="text-2xl font-bold tracking-tight">This Link Has Been Burned</h1>
-    <p class="text-zinc-400 text-sm">This was a one-time use link, and it has already been accessed and burned.</p>
-  </div>
-</body>
-</html>`)
+	return renderNotice(c, burnedPage)
+}
+
+// crossSiteCookiesRequireSecure reports whether the deployment is served over
+// https, which is the only case where a SameSite=None cookie is accepted.
+func crossSiteCookiesRequireSecure() bool {
+	frontend := os.Getenv("FRONTEND_URL")
+	if frontend == "" {
+		return false
+	}
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(frontend)), "https://")
 }
 
 func geoOverrideEnabled() bool {
@@ -438,129 +529,14 @@ func hasOGTags(link models.ShortLink) bool {
 }
 
 func renderOGRedirectHTML(c fiber.Ctx, link models.ShortLink, targetURL string) error {
-	title := ""
-	if link.OGTitle != nil {
-		title = *link.OGTitle
-	}
-	desc := ""
-	if link.OGDescription != nil {
-		desc = *link.OGDescription
-	}
-	img := ""
-	if link.OGImage != nil {
-		img = *link.OGImage
-	}
-
-	requestURL := c.BaseURL() + c.OriginalURL()
-
-	jsTargetURLBytes, err := json.Marshal(targetURL)
-	jsTargetURL := ""
-	if err != nil {
-		jsTargetURL = fmt.Sprintf("%q", targetURL)
-	} else {
-		jsTargetURL = string(jsTargetURLBytes)
-	}
-
-	htmlTargetURL := escapeHTML(targetURL)
-
-	c.Set("Content-Type", "text/html; charset=utf-8")
-	html := fmt.Sprintf(`<!DOCTYPE html>
-<html>
-<head>
-  <meta charset="utf-8">
-  <title>%s</title>
-
-  <!-- Open Graph / Facebook -->
-  <meta property="og:type" content="website" />
-  <meta property="og:url" content="%s" />
-  <meta property="og:title" content="%s" />
-  <meta property="og:description" content="%s" />
-  <meta property="og:image" content="%s" />
-  <meta property="og:site_name" content="Vega" />
-
-  <!-- Twitter Card -->
-  <meta name="twitter:card" content="summary_large_image" />
-  <meta name="twitter:url" content="%s" />
-  <meta name="twitter:title" content="%s" />
-  <meta name="twitter:description" content="%s" />
-  <meta name="twitter:image" content="%s" />
-
-  <!-- Immediate Redirect -->
-  <meta http-equiv="refresh" content="0;url=%s" />
-  <script>window.location.replace(%s);</script>
-</head>
-<body>
-  <p>Redirecting to <a href="%s">%s</a>...</p>
-</body>
-</html>`,
-		escapeHTML(title),
-		escapeHTML(requestURL),
-		escapeHTML(title),
-		escapeHTML(desc),
-		escapeHTML(img),
-		escapeHTML(requestURL),
-		escapeHTML(title),
-		escapeHTML(desc),
-		escapeHTML(img),
-		htmlTargetURL,
-		jsTargetURL,
-		htmlTargetURL,
-		htmlTargetURL,
-	)
-	return c.SendString(html)
-}
-
-func escapeHTML(s string) string {
-	s = strings.ReplaceAll(s, "&", "&amp;")
-	s = strings.ReplaceAll(s, "<", "&lt;")
-	s = strings.ReplaceAll(s, ">", "&gt;")
-	s = strings.ReplaceAll(s, "\"", "&quot;")
-	s = strings.ReplaceAll(s, "'", "&#39;")
-	return s
+	return renderInterstitial(c, link, targetURL)
 }
 
 func renderNotFoundHTML(c fiber.Ctx) error {
-	c.Set("Content-Type", "text/html; charset=utf-8")
-	return c.Status(fiber.StatusNotFound).SendString(`<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <title>Link Not Found - Vega</title>
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <script src="https://cdn.tailwindcss.com"></script>
-</head>
-<body class="bg-zinc-950 text-zinc-100 min-h-screen flex items-center justify-center p-6 font-sans">
-  <div class="max-w-md w-full text-center space-y-6">
-    <p class="text-8xl font-black text-zinc-800 select-none">404</p>
-    <div class="space-y-4 border border-zinc-800/80 bg-zinc-900/40 backdrop-blur-xl p-8 rounded-3xl shadow-2xl">
-      <div class="mx-auto text-rose-400 bg-rose-950/20 w-fit p-4 rounded-full border border-rose-500/20">
-        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor" class="w-8 h-8">
-          <path stroke-linecap="round" stroke-linejoin="round" d="M13.19 8.688a4.5 4.5 0 0 1 1.242 7.244l-4.5 4.5a4.5 4.5 0 0 1-6.364-6.364l1.757-1.757m13.35-.622 1.757-1.757a4.5 4.5 0 0 0-6.364-6.364l-4.5 4.5a4.5 4.5 0 0 0 1.242 7.244" />
-        </svg>
-      </div>
-      <h1 class="text-2xl font-bold tracking-tight">Short Link Not Found</h1>
-      <p class="text-zinc-400 text-sm">This link doesn&apos;t exist or may have been removed. Double-check the URL and try again.</p>
-    </div>
-  </div>
-</body>
-</html>`)
+	return renderNotice(c, notFoundPage)
 }
 
-func logClickAsync(c fiber.Ctx, linkID int) {
-	purpose := strings.ToLower(c.Get("Purpose"))
-	secPurpose := strings.ToLower(c.Get("Sec-Purpose"))
-	xPurpose := strings.ToLower(c.Get("X-Purpose"))
-	secPrerender := strings.ToLower(c.Get("Sec-Prerender"))
-	xMoz := strings.ToLower(c.Get("X-Moz"))
-
-	if strings.Contains(purpose, "prefetch") || strings.Contains(purpose, "prerender") ||
-		strings.Contains(secPurpose, "prefetch") || strings.Contains(secPurpose, "prerender") ||
-		strings.Contains(xPurpose, "prefetch") || strings.Contains(xPurpose, "prerender") ||
-		strings.Contains(secPrerender, "prefetch") || strings.Contains(secPrerender, "prerender") ||
-		strings.Contains(xMoz, "prefetch") {
-		return
-	}
-
+func logClickAsync(c fiber.Ctx, linkID int, target redirectTarget) {
 	browser, osName := utils.ParseUserAgent(c.Get("User-Agent"))
 
 	referrer := c.Get("Referer")
@@ -570,11 +546,20 @@ func logClickAsync(c fiber.Ctx, linkID int) {
 		referrer = u.Host
 	}
 
+	country := target.Country
+	if country == "" {
+		country = "Unknown"
+	}
+
 	clicklog.Record(clicklog.Event{
-		LinkID:    int32(linkID),
-		ClickedAt: time.Now().UTC(),
-		Browser:   browser,
-		OS:        osName,
-		Referrer:  referrer,
+		LinkID:      int32(linkID),
+		ClickedAt:   time.Now().UTC(),
+		Browser:     browser,
+		OS:          osName,
+		Referrer:    referrer,
+		Destination: target.URL,
+		Rule:        target.Rule,
+		Device:      target.Device,
+		Country:     country,
 	})
 }
